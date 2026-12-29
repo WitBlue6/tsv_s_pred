@@ -21,20 +21,22 @@ R001,0,0,0,0,0,0
 
 当前 501 条记录中有一组重复零偏差工况，数据加载时会合并一致的重复项。剩余 **500 组几何**按批次比例抽取 **400 组训练、50 组验证、50 组独立测试**。默认随机种子为 42。独立测试集用于报告同批次采样范围内的新几何误差。若需评估对新批次或新工艺范围的泛化，另留整批数据验证。
 
-## 训练
+## 安装与训练
 
-需要 Python 3.10 或更新版本。训练命令默认使用 `datas/`，可通过 `--data-dir` 指定其他目录。
-
-```bash
-python -m pip install -r requirements.txt
-python train.py --device cpu --out-dir runs/baseline
-```
-
-在装有 CUDA 版 PyTorch 的服务器上，可指定一张可用显卡。例如使用物理 GPU 0。
+需要 uv 和 Python 3.10 或更新版本。从仓库根目录运行 `uv sync --locked` 按 `uv.lock` 安装依赖，环境位于 `.venv/`。训练默认读取 `datas/`，可用 `--data-dir` 指定其他目录。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python train.py --device cuda --out-dir runs/gpu0
+uv sync --locked
+uv run --locked python train.py --device cpu --out-dir runs/local
 ```
+
+通用依赖使用清华 PyPI 镜像。在 Linux x86_64 上，uv 从 PyTorch 官方源安装 CUDA 12.8 构建。在 `pku3090` 上可指定一张可用显卡，例如物理 GPU 0。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run --locked python train.py --device cuda --out-dir runs/gpu0
+```
+
+依赖通过 `uv add` 和 `uv remove` 管理，更新后一起提交 `pyproject.toml` 和 `uv.lock`。
 
 每次训练使用一个新目录，避免覆盖已有结果。
 
@@ -51,6 +53,6 @@ CUDA_VISIBLE_DEVICES=0 python train.py --device cuda --out-dir runs/gpu0
 输入 CSV 使用上面六列几何参数，`ID` 可省略。每个输入对应 600 行输出，包含几何参数、`Freq_GHz`、`S21_dB` 和 `S11_dB`。
 
 ```bash
-python predict.py --checkpoint runs/baseline/best.pt \
+uv run --locked python predict.py --checkpoint runs/baseline/best.pt \
   --input new_geometries.csv --output runs/baseline/new_predictions.csv
 ```
