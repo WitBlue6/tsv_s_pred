@@ -3,11 +3,8 @@
 import argparse
 from pathlib import Path
 
-import numpy as np
-import torch
-
 from data import read_geometries, write_predictions
-from model import CurveModel, resolve_device
+from model import load_curve_model, predict_curves, resolve_device
 
 
 def main():
@@ -24,25 +21,12 @@ def main():
     try:
         ids, geometries = read_geometries(args.input)
         device = resolve_device(args.device)
-        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-        if checkpoint.get("format_version") != 1:
-            raise ValueError("Unsupported checkpoint format.")
-        frequencies = checkpoint["frequencies_ghz"].numpy()
-        model = CurveModel(len(frequencies), tuple(checkpoint["ranks"]))
-        model.load_state_dict(checkpoint["model_state"])
-        model.to(device).eval()
-
-        predictions = []
-        with torch.inference_mode():
-            for start in range(0, len(geometries), args.batch_size):
-                batch = torch.as_tensor(
-                    geometries[start:start + args.batch_size], dtype=torch.float32, device=device,
-                )
-                predictions.append(model(batch).cpu().numpy())
+        model, frequencies = load_curve_model(args.checkpoint, device)
+        predictions = predict_curves(model, geometries, args.batch_size)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         write_predictions(
             args.output, [(args.input.stem, sample_id) for sample_id in ids],
-            geometries, frequencies, np.concatenate(predictions),
+            geometries, frequencies, predictions,
         )
     except (OSError, ValueError) as error:
         parser.exit(1, f"Prediction failed: {error}\n")

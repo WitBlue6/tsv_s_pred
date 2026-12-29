@@ -56,3 +56,17 @@ CUDA_VISIBLE_DEVICES=0 uv run --locked python train.py --device cuda --out-dir r
 uv run --locked python predict.py --checkpoint runs/baseline/best.pt \
   --input new_geometries.csv --output runs/baseline/new_predictions.csv
 ```
+
+## 用已有权重查看测试效果
+
+将 `--run-dir` 指向已有的训练目录，例如 `runs/baseline` 或服务器上的 `runs/gpu0`。脚本从该目录读取 `best.pt` 和 `split.csv`，使用原来的 `datas/` 按批次和 ID 取回测试真值。它只做推理，输出全测试集的 MAE、RMSE 和谷值误差，并保存所选工况的 S21、S11 对比图。
+
+```bash
+# 列出测试集的编号、批次、ID 和六个输入值
+uv run --locked python evaluate.py --run-dir runs/baseline --list-cases
+
+# 对比第 2 组，默认保存为 runs/baseline/test_case_02.png
+uv run --locked python evaluate.py --run-dir runs/baseline --index 2
+```
+
+也可以用 `--case 500groupTrainingSet_ZHR/100_2 R026` 代替 `--index 2`，或用 `--geometry` 按 CSV 列顺序传入原始的六个参数值。三种方式均从同一个测试集取真值。若训练时的数据路径有变化，可用 `--data-dir` 指定原始数据目录；用 `--output` 可另指定 PNG 路径。图中左侧是全频曲线，右侧是高频陷波的放大对比。

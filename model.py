@@ -49,3 +49,24 @@ def resolve_device(requested):
     if device.type == "mps" and not torch.backends.mps.is_available():
         raise ValueError("MPS is unavailable in this PyTorch environment.")
     return device
+
+
+def load_curve_model(path, device):
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if checkpoint.get("format_version") != 1:
+        raise ValueError("Unsupported checkpoint format.")
+    frequencies = checkpoint["frequencies_ghz"].numpy()
+    model = CurveModel(len(frequencies), tuple(checkpoint["ranks"]))
+    model.load_state_dict(checkpoint["model_state"])
+    return model.to(device).eval(), frequencies
+
+
+@torch.inference_mode()
+def predict_curves(model, geometries, batch_size=128):
+    predictions = []
+    for start in range(0, len(geometries), batch_size):
+        batch = torch.as_tensor(
+            geometries[start:start + batch_size], dtype=torch.float32, device=model.input_mean.device,
+        )
+        predictions.append(model(batch).cpu())
+    return torch.cat(predictions).numpy()
