@@ -88,12 +88,14 @@ CUDA_VISIBLE_DEVICES=0 uv run --locked python train.py \
 将 `--run-dir` 指向含有 `best.pt` 和 `split.csv` 的训练目录，并用 `--data-dir` 指向原始数据。脚本沿用保存的测试划分，打印全测试集指标，并为所选工况绘制仿真值与预测值的对比。
 
 ```bash
-# 列出测试工况及输入列
+# 查看测试集指标、每组输入和 S21、S11 的全频 MAE
 uv run --locked python evaluate.py --run-dir runs/baseline --data-dir datas --list-cases
 
 # 绘制列表中的第 1 组工况
 uv run --locked python evaluate.py --run-dir runs/baseline --data-dir datas --index 1
 ```
+
+`--list-cases` 用当前权重重算全测试集的 MAE、RMSE、分频带 MAE，以及各陷波的谷底频率和谷深误差（MAE 和 P95）。清单含每组的 `S21_MAE_dB` 和 `S11_MAE_dB`。清单写到标准输出，汇总写到标准错误，便于用 `> cases.csv` 单独保存清单。
 
 每组工况生成两张 PNG 图，默认保存为训练目录下的 `test_case_01_S21.png` 和 `test_case_01_S11.png`。每张图在同一个坐标轴上绘制全频曲线，蓝色实线为仿真值，橙色实线为模型预测值。用 `--output plots/comparison.png` 可保存为 `plots/comparison_S21.png` 和 `plots/comparison_S11.png`。如果列表中有 `batch_01` 下的 `R026`，也可以用 `--case batch_01 R026` 选择。先看全频 MAE 和 RMSE，再看各陷波窗口的谷底频率和谷深误差。频带定义见 [metrics.py](metrics.py)。
 

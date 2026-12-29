@@ -6,8 +6,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.figure import Figure
 
 from data import CHANNELS, INPUT_COLUMNS, load_dataset
 from metrics import curve_metrics
@@ -53,6 +51,9 @@ def select_case(args, keys, geometries):
 
 
 def plot_comparison(path, channel, frequencies, actual, predicted, key, geometry, index):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
     figure = Figure(figsize=(15, 8.5), facecolor="white")
     FigureCanvasAgg(figure)
     axis = figure.subplots()
@@ -89,20 +90,44 @@ def plot_comparison(path, channel, frequencies, actual, predicted, key, geometry
     figure.savefig(path, dpi=220, format="png", facecolor=figure.get_facecolor())
 
 
+def write_test_cases(keys, geometries, case_mae=None):
+    writer = csv.writer(sys.stdout)
+    header = ["index", "batch", "ID", *INPUT_COLUMNS]
+    if case_mae is not None:
+        header.extend(f"{channel}_MAE_dB" for channel in CHANNELS)
+    writer.writerow(header)
+    for index, (key, geometry) in enumerate(zip(keys, geometries)):
+        row = [index + 1, *key, *geometry]
+        if case_mae is not None:
+            row.extend(f"{error:.6f}" for error in case_mae[index])
+        writer.writerow(row)
+
+
+def print_test_metrics(report, sample_count, stream):
+    print(f"Test set ({sample_count} cases)", file=stream)
+    for channel, scores in report.items():
+        print(f"  {channel}: MAE {scores['mae_db']:.4f} dB, RMSE {scores['rmse_db']:.4f} dB", file=stream)
+        for band, valley in scores["valleys"].items():
+            print(f"    {band.replace('_', ' ')}: curve MAE {valley['mae_db']:.4f} dB", file=stream)
+            print(f"      Valley frequency error: MAE {valley['frequency_mae_ghz']:.3f} GHz, "
+                  f"P95 {valley['frequency_p95_ghz']:.3f} GHz", file=stream)
+            print(f"      Valley depth error: MAE {valley['depth_mae_db']:.3f} dB, "
+                  f"P95 {valley['depth_p95_db']:.3f} dB", file=stream)
+
+
 def run_evaluation(args):
     dataset = load_dataset(args.data_dir)
     indices = read_test_indices(args.run_dir / "split.csv", dataset.keys)
     keys = [dataset.keys[index] for index in indices]
     geometries = dataset.inputs[indices]
-    if args.list_cases:
-        writer = csv.writer(sys.stdout)
-        writer.writerow(["index", "batch", "ID", *INPUT_COLUMNS])
-        writer.writerows((index, *key, *geometry)
-                         for index, (key, geometry) in enumerate(zip(keys, geometries), start=1))
+    checkpoint = args.run_dir / "best.pt"
+    if args.list_cases and not checkpoint.exists():
+        write_test_cases(keys, geometries)
+        print(f"Test metrics require the checkpoint at {checkpoint}.", file=sys.stderr)
         return
 
-    selected = select_case(args, keys, geometries)
-    model, frequencies = load_curve_model(args.run_dir / "best.pt", resolve_device(args.device))
+    selected = None if args.list_cases else select_case(args, keys, geometries)
+    model, frequencies = load_curve_model(checkpoint, resolve_device(args.device))
     if not np.array_equal(frequencies, dataset.frequencies):
         raise ValueError("The checkpoint and dataset frequency grids differ.")
 
@@ -111,6 +136,12 @@ def run_evaluation(args):
     if not np.isfinite(predicted).all():
         raise ValueError("The checkpoint produced a nonfinite prediction.")
     report = curve_metrics(frequencies, predicted, actual)
+    if args.list_cases:
+        write_test_cases(keys, geometries, np.abs(predicted - actual).mean(axis=-1))
+        sys.stdout.flush()
+        print_test_metrics(report, len(keys), sys.stderr)
+        return
+
     basename = args.output or args.run_dir / f"test_case_{selected + 1:02d}.png"
     plot_paths = []
     for channel_index, channel in enumerate(CHANNELS):
@@ -119,13 +150,7 @@ def run_evaluation(args):
                         predicted[selected, channel_index], keys[selected], geometries[selected], selected)
         plot_paths.append(plot_path)
 
-    print(f"Test set ({len(keys)} cases)")
-    for channel, scores in report.items():
-        print(f"  {channel}: MAE {scores['mae_db']:.4f} dB, RMSE {scores['rmse_db']:.4f} dB")
-        for band, valley in scores["valleys"].items():
-            print(f"    {band.replace('_', ' ')}: curve MAE {valley['mae_db']:.4f} dB, "
-                  f"valley frequency MAE {valley['frequency_mae_ghz']:.3f} GHz, "
-                  f"valley depth MAE {valley['depth_mae_db']:.3f} dB")
+    print_test_metrics(report, len(keys), sys.stdout)
     print(f"Plotted test case {selected + 1}: {' / '.join(keys[selected])}")
     for channel, plot_path in zip(CHANNELS, plot_paths):
         print(f"{channel} comparison: {plot_path.resolve()}")
@@ -138,7 +163,7 @@ def main():
     parser.add_argument("--device", default="cpu", help="auto, cpu, cuda, cuda:N, or mps")
     parser.add_argument("--output", type=Path, help="Base PNG path with _S21 and _S11 appended to the name")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--list-cases", action="store_true", help="List the recorded test cases and their input values")
+    selection.add_argument("--list-cases", action="store_true", help="List test cases and their MAE, and print aggregate test metrics")
     selection.add_argument("--index", type=int, help="One-based test case index (default: 1)")
     selection.add_argument("--case", nargs=2, metavar=("BATCH", "ID"), help="Select by exact batch and ID")
     selection.add_argument(
