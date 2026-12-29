@@ -1,0 +1,50 @@
+"""Evaluate curve amplitudes and the location and depth of each response valley."""
+
+import numpy as np
+
+from data import CHANNELS
+
+
+VALLEY_WINDOWS = {
+    "S21": ((50.0, 54.0),),
+    "S11": ((8.0, 15.0), (25.0, 31.0), (39.0, 45.0), (50.0, 57.0)),
+}
+
+
+def frequency_weights(frequencies):
+    weights = np.ones((len(CHANNELS), len(frequencies)), dtype=np.float32)
+    for index, channel in enumerate(CHANNELS):
+        for low, high in VALLEY_WINDOWS[channel]:
+            weights[index, (frequencies >= low) & (frequencies <= high)] = 2.0
+    return weights / weights.mean(axis=1, keepdims=True)
+
+
+def curve_metrics(frequencies, predicted, measured):
+    metrics = {}
+    for index, channel in enumerate(CHANNELS):
+        estimate, truth = predicted[:, index], measured[:, index]
+        error = estimate - truth
+        valleys = {}
+        for low, high in VALLEY_WINDOWS[channel]:
+            if low < frequencies[0] or high > frequencies[-1]:
+                continue
+            mask = (frequencies >= low) & (frequencies <= high)
+            if mask.sum() < 3:
+                continue
+            band = frequencies[mask]
+            estimated_band, true_band = estimate[:, mask], truth[:, mask]
+            frequency_error = np.abs(band[estimated_band.argmin(axis=1)] - band[true_band.argmin(axis=1)])
+            depth_error = np.abs(estimated_band.min(axis=1) - true_band.min(axis=1))
+            valleys[f"{low:g}-{high:g}_GHz"] = {
+                "mae_db": float(np.abs(error[:, mask]).mean()),
+                "frequency_mae_ghz": float(frequency_error.mean()),
+                "frequency_p95_ghz": float(np.quantile(frequency_error, 0.95)),
+                "depth_mae_db": float(depth_error.mean()),
+                "depth_p95_db": float(np.quantile(depth_error, 0.95)),
+            }
+        metrics[channel] = {
+            "mae_db": float(np.abs(error).mean()),
+            "rmse_db": float(np.sqrt(np.mean(error ** 2))),
+            "valleys": valleys,
+        }
+    return metrics
