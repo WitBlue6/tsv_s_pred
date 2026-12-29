@@ -1,72 +1,93 @@
 # RDL 对准偏差的 S 参数预测
 
-输入上下 RDL 的六个几何偏差量，预测固定频率网格上的 S21 和 S11 幅值，单位为 dB。当前数据的网格为 0.1–60 GHz，步长 0.1 GHz。
+使用上下两层 RDL 的 X、Y 平移和旋转角，预测每组几何对应的 S21、S11 幅值曲线。输出以 dB 为单位，使用训练数据的频率网格。
 
 ```text
-六个几何偏差 → 标准化 → 共享 MLP 6 → 64 → 64
-                         ├─ S21 输出头 64 → 32 → 8  → PCA 解码 → S21 曲线
-                         └─ S11 输出头 64 → 32 → 48 → PCA 解码 → S11 曲线
+六个几何偏差 → 输入标准化 → 共享 MLP
+                             ├─ S21 系数 → PCA 解码 → S21 曲线
+                             └─ S11 系数 → PCA 解码 → S11 曲线
 ```
 
-训练集拟合输入均值、标准差以及两组 PCA 基。模型权重文件包含这些参数和频率网格。训练损失在解码后的 dB 曲线上计算，每个通道分别归一化，陷波频带的频点权重是普通频点的两倍。验证集损失用于早停和选择 checkpoint。
+## 1. 安装依赖
 
-## 数据和划分
-
-数据目录可包含多级子目录。每批用同目录、同编号的 `Input_*.csv`、`S21_*.csv` 和 `S11_*.csv`，批内按 `ID` 对齐。两个响应文件必须使用相同的频率网格。输入按列名读取，顺序和单位如下。
-
-```csv
-ID,TopX_um,TopY_um,TopAngle_deg,BotX_um,BotY_um,BotAngle_deg
-R001,0,0,0,0,0,0
-```
-
-当前 501 条记录中有一组重复零偏差工况，数据加载时会合并一致的重复项。剩余 **500 组几何**按批次比例抽取 **400 组训练、50 组验证、50 组独立测试**。默认随机种子为 42。独立测试集用于报告同批次采样范围内的新几何误差。若需评估对新批次或新工艺范围的泛化，另留整批数据验证。
-
-## 安装与训练
-
-需要 uv 和 Python 3.10 或更新版本。从仓库根目录运行 `uv sync --locked` 按 `uv.lock` 安装依赖，环境位于 `.venv/`。训练默认读取 `datas/`，可用 `--data-dir` 指定其他目录。
+需要 [uv](https://docs.astral.sh/uv/) 和 Python 3.10 或以上版本。在仓库根目录安装依赖。
 
 ```bash
 uv sync --locked
-uv run --locked python train.py --device cpu --out-dir runs/local
 ```
 
-通用依赖使用清华 PyPI 镜像。在 Linux x86_64 上，uv 从 PyTorch 官方源安装 CUDA 12.8 构建。在 `pku3090` 上可指定一张可用显卡，例如物理 GPU 0。
+依赖版本由 `uv.lock` 锁定，环境位于 `.venv/`。Linux x86_64 使用 PyTorch 的 CUDA 12.8 构建，软件源配置见 [pyproject.toml](pyproject.toml)。
+
+## 2. 准备数据
+
+把自己的仿真数据放到 `datas/`，或在运行时用 `--data-dir` 指定目录。数据加载器会递归查找批次。每套输入和响应文件放在同一目录，文件名使用相同的数字后缀。
+
+```text
+datas/
+└── batch_01/
+    ├── Input_1.csv
+    ├── S21_1.csv
+    └── S11_1.csv
+```
+
+`Input_*.csv` 的表头如下，平移使用 µm，旋转角使用度。
+
+```csv
+ID,TopX_um,TopY_um,TopAngle_deg,BotX_um,BotY_um,BotAngle_deg
+```
+
+`S21_*.csv` 和 `S11_*.csv` 各保存一条响应的频率网格，下面是表头格式示例。
+
+```csv
+ID,0.1GHz_dB,0.2GHz_dB,0.3GHz_dB
+```
+
+每行代表一组几何。三个文件按批内 `ID` 对齐，所有响应文件使用相同且严格递增的频率列。同一几何的重复记录在曲线一致时合并，冲突的记录需先核对。`datas/` 和 `runs/` 已加入 Git 忽略规则。
+
+## 3. 训练模型
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 uv run --locked python train.py --device cuda --out-dir runs/gpu0
+uv run --locked python train.py --data-dir datas --device cpu --out-dir runs/baseline
 ```
 
-依赖通过 `uv add` 和 `uv remove` 管理，更新后一起提交 `pyproject.toml` 和 `uv.lock`。
+使用 CUDA 时，将 `--device` 改为 `cuda`，并选择可用显卡。每次训练使用新的输出目录。
 
-每次训练使用一个新目录，避免覆盖已有结果。
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run --locked python train.py \
+  --data-dir datas --device cuda --out-dir runs/gpu
+```
 
-| 文件 | 内容 |
+- **划分** 默认按批次比例抽取 50 组验证、50 组独立测试，其余用于训练。可用 `--val-size`、`--test-size` 和 `--seed` 调整划分。
+- **PCA** 默认保留 S21 的 8 个分量和 S11 的 48 个分量。可用 `--s21-components` 和 `--s11-components` 调整。每个分量数上限取训练样本数减一与频点数中的较小值。
+- **训练** 输入标准化和 PCA 基都由训练集拟合。损失在解码后的 dB 曲线上计算，陷波频带赋予更高权重。用验证集损失选择权重和早停，再报告独立测试误差。
+
+| 产物 | 用途 |
 | --- | --- |
-| `best.pt` | 验证损失最低的模型，含预处理和频率网格 |
-| `split.csv` | 每组几何的批次、ID 和划分归属 |
+| `best.pt` | 验证集损失最低的权重，包含输入标准化、PCA 解码矩阵和频率网格 |
+| `split.csv` | 每组几何的批次、ID 和训练、验证或测试归属 |
 | `history.csv` | 每轮训练损失、验证损失和学习率 |
-| `metrics.json` | 验证集、测试集的全频 MAE/RMSE、分频带 MAE、谷底频率和谷深误差 |
-| `test_predictions.csv` | 独立测试集上逐几何、逐频点的预测值和真值 |
+| `metrics.json` | 验证集和测试集的 MAE、RMSE 及陷波误差 |
+| `test_predictions.csv` | 测试集每组几何在每个频点的预测值和仿真值 |
 
-## 预测新几何
+## 4. 用已有权重评估并绘图
 
-输入 CSV 使用上面六列几何参数，`ID` 可省略。每个输入对应 600 行输出，包含几何参数、`Freq_GHz`、`S21_dB` 和 `S11_dB`。
+将 `--run-dir` 指向含有 `best.pt` 和 `split.csv` 的训练目录，并用 `--data-dir` 指向原始数据。脚本沿用保存的测试划分，打印全测试集指标，并为所选工况绘制仿真值与预测值的对比。
+
+```bash
+# 列出测试工况及输入列
+uv run --locked python evaluate.py --run-dir runs/baseline --data-dir datas --list-cases
+
+# 绘制列表中的第 1 组工况
+uv run --locked python evaluate.py --run-dir runs/baseline --data-dir datas --index 1
+```
+
+对比图默认保存为训练目录下的 `test_case_01.png`，可用 `--output` 指定 PNG 路径。如果列表中有 `batch_01` 下的 `R026`，也可以用 `--case batch_01 R026` 选择。先看全频 MAE 和 RMSE，再看各陷波窗口的谷底频率和谷深误差。频带定义见 [metrics.py](metrics.py)。
+
+## 5. 预测新几何
+
+准备一个使用相同输入列名的 CSV，`ID` 可省略。每组几何输出一条 S21 和一条 S11 曲线，结果长表包含频率、两条曲线的 dB 值和输入参数。
 
 ```bash
 uv run --locked python predict.py --checkpoint runs/baseline/best.pt \
   --input new_geometries.csv --output runs/baseline/new_predictions.csv
 ```
-
-## 用已有权重查看测试效果
-
-将 `--run-dir` 指向已有的训练目录，例如 `runs/baseline` 或服务器上的 `runs/gpu0`。脚本从该目录读取 `best.pt` 和 `split.csv`，使用原来的 `datas/` 按批次和 ID 取回测试真值。它只做推理，输出全测试集的 MAE、RMSE 和谷值误差，并保存所选工况的 S21、S11 对比图。
-
-```bash
-# 列出测试集的编号、批次、ID 和六个输入值
-uv run --locked python evaluate.py --run-dir runs/baseline --list-cases
-
-# 对比第 2 组，默认保存为 runs/baseline/test_case_02.png
-uv run --locked python evaluate.py --run-dir runs/baseline --index 2
-```
-
-也可以用 `--case 500groupTrainingSet_ZHR/100_2 R026` 代替 `--index 2`，或用 `--geometry` 按 CSV 列顺序传入原始的六个参数值。三种方式均从同一个测试集取真值。若训练时的数据路径有变化，可用 `--data-dir` 指定原始数据目录；用 `--output` 可另指定 PNG 路径。图中左侧是全频曲线，右侧是高频陷波的放大对比。
