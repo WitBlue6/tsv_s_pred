@@ -1,4 +1,4 @@
-"""Evaluate a saved checkpoint on its original test cases and plot one comparison."""
+"""Evaluate a saved checkpoint and plot separate S21 and S11 comparisons."""
 
 import argparse
 import csv
@@ -10,7 +10,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from data import CHANNELS, INPUT_COLUMNS, load_dataset
-from metrics import VALLEY_WINDOWS, curve_metrics
+from metrics import curve_metrics
 from model import load_curve_model, predict_curves, resolve_device
 
 
@@ -52,54 +52,41 @@ def select_case(args, keys, geometries):
     return int(matches[0])
 
 
-def plot_comparison(path, frequencies, actual, predicted, key, geometry, index):
-    figure = Figure(figsize=(11.2, 7.6), facecolor="white")
+def plot_comparison(path, channel, frequencies, actual, predicted, key, geometry, index):
+    figure = Figure(figsize=(15, 8.5), facecolor="white")
     FigureCanvasAgg(figure)
-    axes = figure.subplots(2, 2)
-    figure.subplots_adjust(left=0.087, right=0.969, top=0.755, bottom=0.092, hspace=0.60, wspace=0.30)
-    figure.text(0.087, 0.945, "S-parameter prediction", fontsize=22, weight="bold", color="#172838")
-    figure.text(0.087, 0.895, f"Held-out case {index + 1}   |   {key[0]} / {key[1]}",
-                fontsize=10.5, color="#435768")
+    axis = figure.subplots()
+    figure.subplots_adjust(left=0.075, right=0.968, top=0.782, bottom=0.105)
+    figure.text(0.075, 0.939, f"{channel} prediction", fontsize=24, weight="bold", color="#172838")
+    figure.text(0.075, 0.887, f"Held-out case {index + 1}   |   {key[0]} / {key[1]}",
+                fontsize=12, color="#435768")
     top_x, top_y, top_angle, bottom_x, bottom_y, bottom_angle = geometry
     figure.text(
-        0.087, 0.855,
+        0.075, 0.849,
         f"Top RDL ({top_x:g}, {top_y:g}) µm, {top_angle:g}°    |    "
         f"Bottom RDL ({bottom_x:g}, {bottom_y:g}) µm, {bottom_angle:g}°",
-        fontsize=10.5, color="#435768",
+        fontsize=11.5, color="#435768",
     )
 
-    for channel_index, channel in enumerate(CHANNELS):
-        low, high = VALLEY_WINDOWS[channel][-1]
-        views = (
-            ("Full band", np.ones_like(frequencies, dtype=bool)),
-            (f"{low:g}–{high:g} GHz detail", (frequencies >= low) & (frequencies <= high)),
-        )
-        for column, (label, mask) in enumerate(views):
-            axis = axes[channel_index, column]
-            if np.count_nonzero(mask) < 2:
-                axis.set_axis_off()
-                continue
-            f = frequencies[mask]
-            measured, estimate = actual[channel_index, mask], predicted[channel_index, mask]
-            mae = np.abs(measured - estimate).mean()
-            axis.plot(f, measured, color="#182b3a", linewidth=1.8, label="Simulation")
-            axis.plot(f, estimate, color="#c45527", linewidth=1.7, linestyle="--", label="Model")
-            axis.set_xlim(f[0], f[-1])
-            axis.set_title(f"{channel}   |   {label}   |   MAE {mae:.3f} dB",
-                           loc="left", fontsize=10.5, fontweight="bold", pad=10)
-            axis.set_xlabel("Frequency (GHz)", fontsize=9.5)
-            axis.set_ylabel(f"{channel} (dB)", fontsize=9.5)
-            axis.grid(True, color="#e1e7eb", linewidth=0.7)
-            axis.set_axisbelow(True)
-            axis.spines[["top", "right"]].set_visible(False)
-            axis.spines[["left", "bottom"]].set_color("#9eaeb9")
-            axis.tick_params(labelsize=9, colors="#3a4c5a")
+    axis.plot(frequencies, actual, color="#225b85", linewidth=2.6, linestyle="-", label="Simulation")
+    axis.plot(frequencies, predicted, color="#d2642b", linewidth=1.6, linestyle="-", label="Model")
+    if len(frequencies) > 1:
+        axis.set_xlim(frequencies[0], frequencies[-1])
+    mae = np.abs(actual - predicted).mean()
+    axis.set_title(f"Full band   |   MAE {mae:.3f} dB", loc="left", fontsize=13, fontweight="bold", pad=11)
+    axis.set_xlabel("Frequency (GHz)", fontsize=12)
+    axis.set_ylabel(f"{channel} (dB)", fontsize=12)
+    axis.grid(True, color="#e1e7eb", linewidth=0.7)
+    axis.set_axisbelow(True)
+    axis.spines[["top", "right"]].set_visible(False)
+    axis.spines[["left", "bottom"]].set_color("#9eaeb9")
+    axis.tick_params(labelsize=11, colors="#3a4c5a")
 
-    handles, labels = axes[0, 0].get_legend_handles_labels()
-    figure.legend(handles, labels, loc="upper right", bbox_to_anchor=(0.975, 0.958),
-                  ncol=2, frameon=False, fontsize=10)
+    handles, labels = axis.get_legend_handles_labels()
+    figure.legend(handles, labels, loc="upper right", bbox_to_anchor=(0.973, 0.953),
+                  ncol=2, frameon=False, fontsize=12)
     path.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(path, dpi=180, format="png", facecolor=figure.get_facecolor())
+    figure.savefig(path, dpi=220, format="png", facecolor=figure.get_facecolor())
 
 
 def run_evaluation(args):
@@ -124,9 +111,13 @@ def run_evaluation(args):
     if not np.isfinite(predicted).all():
         raise ValueError("The checkpoint produced a nonfinite prediction.")
     report = curve_metrics(frequencies, predicted, actual)
-    plot_path = args.output or args.run_dir / f"test_case_{selected + 1:02d}.png"
-    plot_comparison(plot_path, frequencies, actual[selected], predicted[selected],
-                    keys[selected], geometries[selected], selected)
+    basename = args.output or args.run_dir / f"test_case_{selected + 1:02d}.png"
+    plot_paths = []
+    for channel_index, channel in enumerate(CHANNELS):
+        plot_path = basename.with_stem(f"{basename.stem}_{channel}")
+        plot_comparison(plot_path, channel, frequencies, actual[selected, channel_index],
+                        predicted[selected, channel_index], keys[selected], geometries[selected], selected)
+        plot_paths.append(plot_path)
 
     print(f"Test set ({len(keys)} cases)")
     for channel, scores in report.items():
@@ -136,7 +127,8 @@ def run_evaluation(args):
                   f"valley frequency MAE {valley['frequency_mae_ghz']:.3f} GHz, "
                   f"valley depth MAE {valley['depth_mae_db']:.3f} dB")
     print(f"Plotted test case {selected + 1}: {' / '.join(keys[selected])}")
-    print(f"Comparison: {plot_path.resolve()}")
+    for channel, plot_path in zip(CHANNELS, plot_paths):
+        print(f"{channel} comparison: {plot_path.resolve()}")
 
 
 def main():
@@ -144,7 +136,7 @@ def main():
     parser.add_argument("--run-dir", type=Path, default=Path("runs/baseline"), help="Contains best.pt and split.csv")
     parser.add_argument("--data-dir", type=Path, default=Path("datas"), help="The original simulation data directory")
     parser.add_argument("--device", default="cpu", help="auto, cpu, cuda, cuda:N, or mps")
-    parser.add_argument("--output", type=Path, help="Output PNG path")
+    parser.add_argument("--output", type=Path, help="Base PNG path with _S21 and _S11 appended to the name")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--list-cases", action="store_true", help="List the recorded test cases and their input values")
     selection.add_argument("--index", type=int, help="One-based test case index (default: 1)")

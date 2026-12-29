@@ -95,7 +95,7 @@ uv run --locked python evaluate.py --run-dir runs/baseline --data-dir datas --li
 uv run --locked python evaluate.py --run-dir runs/baseline --data-dir datas --index 1
 ```
 
-对比图默认保存为训练目录下的 `test_case_01.png`，可用 `--output` 指定 PNG 路径。如果列表中有 `batch_01` 下的 `R026`，也可以用 `--case batch_01 R026` 选择。先看全频 MAE 和 RMSE，再看各陷波窗口的谷底频率和谷深误差。频带定义见 [metrics.py](metrics.py)。
+每组工况生成两张 PNG 图，默认保存为训练目录下的 `test_case_01_S21.png` 和 `test_case_01_S11.png`。每张图在同一个坐标轴上绘制全频曲线，蓝色实线为仿真值，橙色实线为模型预测值。用 `--output plots/comparison.png` 可保存为 `plots/comparison_S21.png` 和 `plots/comparison_S11.png`。如果列表中有 `batch_01` 下的 `R026`，也可以用 `--case batch_01 R026` 选择。先看全频 MAE 和 RMSE，再看各陷波窗口的谷底频率和谷深误差。频带定义见 [metrics.py](metrics.py)。
 
 ## 5. 预测新几何
 
