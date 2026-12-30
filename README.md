@@ -110,6 +110,17 @@ uv run --locked python train_valleys.py --base-run runs/baseline \
   --epochs 240 --seed 42 --out-dir runs/window_mlp
 ```
 
+### 一阶段联合训练
+
+`test` 分支上的 `--from-scratch` 从随机初始化开始，在一次训练中同时更新共享 MLP、PCA 系数头和 S11 谷底参数头。PCA 基、频率网格和标准化参数由训练数据计算。单谷解码器保留在前向传播中，反向传播会更新共享特征以及参与窗口端点预测的 PCA 头。
+
+```bash
+uv run --locked python train_valleys.py --from-scratch --data-dir datas \
+  --landmark-head depth-attention --epochs 400 --seed 42 --out-dir runs/joint_attention
+```
+
+用 `--split-file runs/baseline/split.csv` 复用已有划分并控制对照条件。一阶段模式只读取该 CSV，使用新初始化的网络权重。用 `--landmark-head shared-linear` 让同一个 64 维骨干特征直接通过线性层输出所有谷底参数。用 `--pca-anchor-weight 0.1` 可额外监督 S11 的 PCA 基线曲线。 用 `--s21-loss-weight` 调整 S21 全频损失权重，默认为 1。训练产物仍可用 `evaluate.py` 和 `predict.py` 读取。
+
 ### 训练产物
 
 | 产物 | 用途 |

@@ -137,11 +137,13 @@ class DepthResidualLandmarkHead(nn.Module):
 
 
 class ValleyLandmarkModel(nn.Module):
-    """Replace eligible S11 windows with monotone profiles anchored to the frozen PCA model."""
+    """Replace eligible S11 windows with monotone profiles anchored to the PCA model."""
 
-    def __init__(self, baseline, frequencies, windows, *, head_type="mlp"):
+    def __init__(self, baseline, frequencies, windows, *, head_type="mlp", freeze_baseline=True):
         super().__init__()
-        self.baseline = baseline.requires_grad_(False).eval()
+        self.baseline = baseline
+        if freeze_baseline:
+            self.baseline.requires_grad_(False).eval()
         self.windows = tuple(windows)
         self.head_type = head_type
         n_windows = len(self.windows)
@@ -152,6 +154,8 @@ class ValleyLandmarkModel(nn.Module):
         self.register_buffer("knots", torch.tensor([0., .001, .008, .031, .125, .40, 1.]))
         if head_type == "mlp":
             self.landmarks = nn.Sequential(nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, n_windows * 14))
+        elif head_type == "shared-linear":
+            self.landmarks = nn.Linear(64, n_windows * 14)
         elif head_type == "window-mlp":
             self.landmarks = WindowLandmarkHead(n_windows)
         elif head_type == "attention":
@@ -168,7 +172,10 @@ class ValleyLandmarkModel(nn.Module):
     def predict_with_landmarks(self, inputs):
         features = self.baseline.encode(inputs)
         base = self.baseline.decode(features)
-        if self.head_type == "mlp":
+        return self.refine_windows(inputs, features, base)
+
+    def refine_windows(self, inputs, features, base):
+        if self.head_type in {"mlp", "shared-linear"}:
             parameters = self.landmarks(features).reshape(-1, len(self.windows), 14)
         else:
             geometry = (inputs - self.baseline.input_mean) / self.baseline.input_scale
