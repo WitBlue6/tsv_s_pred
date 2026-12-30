@@ -82,7 +82,8 @@ uv run --locked python train.py --data-dir datas --device cpu --out-dir runs/bas
 
 ```bash
 uv run --locked python train_valleys.py --base-run runs/baseline \
-  --data-dir datas --device cpu --out-dir runs/s11_landmarks
+  --data-dir datas --device cpu --landmark-head depth-attention --valley-loss base \
+  --out-dir runs/s11_landmarks
 ```
 
 `--base-run` 指向第一阶段的训练目录。第二阶段读取其中的 `best.pt` 和 `split.csv`，冻结基线权重并复用同一份数据和划分。它只在训练曲线符合单谷条件的 S11 窗口学习新参数。新版 `best.pt` 包含两阶段的完整权重，可直接用于评估和预测。
@@ -91,7 +92,7 @@ uv run --locked python train_valleys.py --base-run runs/baseline \
 
 ### 谷底网络与损失实验
 
-`test` 分支支持切换第二阶段的谷底网络和损失。所有实验使用第一阶段的同一份数据划分和基线权重，沿用上述单谷重建。
+第二阶段支持切换谷底网络和损失。所有实验使用第一阶段的同一份数据划分和基线权重，沿用上述单谷重建。
 
 | `--landmark-head` | 结构 |
 | --- | --- |
@@ -105,8 +106,8 @@ uv run --locked python train_valleys.py --base-run runs/baseline \
 
 ```bash
 uv run --locked python train_valleys.py --base-run runs/baseline \
-  --data-dir datas --device cpu --landmark-head depth-attention --valley-loss base \
-  --epochs 240 --seed 42 --out-dir runs/depth_attention
+  --data-dir datas --device cpu --landmark-head window-mlp --valley-loss base \
+  --epochs 240 --seed 42 --out-dir runs/window_mlp
 ```
 
 ### 训练产物
