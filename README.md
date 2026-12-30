@@ -82,12 +82,33 @@ uv run --locked python train.py --data-dir datas --device cpu --out-dir runs/bas
 
 ```bash
 uv run --locked python train_valleys.py --base-run runs/baseline \
-  --data-dir datas --device cpu --out-dir runs/s11_landmarks
+  --data-dir datas --device cpu --landmark-head depth-attention --valley-loss base \
+  --out-dir runs/s11_landmarks
 ```
 
 `--base-run` 指向第一阶段的训练目录。第二阶段读取其中的 `best.pt` 和 `split.csv`，冻结基线权重并复用同一份数据和划分。它只在训练曲线符合单谷条件的 S11 窗口学习新参数。新版 `best.pt` 包含两阶段的完整权重，可直接用于评估和预测。
 
 第二阶段的损失为全频损失加上三项辅助损失。S11 谷底局部项的权重为 0.02，谷底频率项为 0.025，谷深项为 0.02。后两项分别用 0.1 GHz 和 3 dB 归一化误差，再计算 Smooth L1。频率标签由仿真谷底附近三个采样点在功率域做二次插值得到。谷深监督比较预测和仿真在原频率网格上各自的最小 dB 值。
+
+### 谷底网络与损失实验
+
+第二阶段支持切换谷底网络和损失。所有实验使用第一阶段的同一份数据划分和基线权重，沿用上述单谷重建。
+
+| `--landmark-head` | 结构 |
+| --- | --- |
+| `mlp` | 默认的共享 MLP，从 64 维基线特征输出全部窗口参数 |
+| `window-mlp` | 将 6 个标准化几何量与 64 维基线特征拼接，每个窗口用独立的 `70 → 32 → 14` MLP |
+| `attention` | 将 6 个几何量、1 个基线特征和每个窗口的查询向量映射为 32 维 token，经一层 4 头 Transformer 输出窗口参数 |
+| `depth-attention` | 用分窗口 MLP 预测全部参数，再用小 Transformer 为每个窗口的谷深参数提供一个修正量 |
+| `depth-mlp` | 用参数量接近的 `70 → 150 → K` MLP 提供同样的谷深修正，用于与注意力对照 |
+
+`--valley-loss base` 使用上述第二阶段损失。`tail` 在此基础上，对每个窗口中当前批次谷深误差最大的四分之一工况加权。`joint` 增加一个可微损失，同时提高真实谷底 ±0.1 GHz 内的频率得分和 2 dB 谷深容差内的得分。频率得分由预测窗口的 dB 值经 softmax 得到，谷深得分由误差经 sigmoid 得到。各组仍以相同的验证目标保存最佳权重。
+
+```bash
+uv run --locked python train_valleys.py --base-run runs/baseline \
+  --data-dir datas --device cpu --landmark-head window-mlp --valley-loss base \
+  --epochs 240 --seed 42 --out-dir runs/window_mlp
+```
 
 ### 训练产物
 
@@ -110,7 +131,7 @@ uv run --locked python evaluate.py --run-dir runs/s11_landmarks --data-dir datas
 
 汇总包含全频 MAE、RMSE、各陷波频带的 MAE、谷底频率和谷深误差的 MAE 与 P95，以及预测谷数超过仿真谷数的工况数。样本清单包含每组的两条曲线 MAE。用 `> cases.csv` 可单独保存清单，汇总仍显示在终端。
 
-评估时，谷底频率和深度均取原频率网格上的最小点。全频 MAE 衡量整体拟合。S11 的关键窗口可结合谷深 MAE、P95 和谷底频率误差对比。已有工程容差时，可用 `test_predictions.csv` 按工况计算位置和深度**同时达标**的比例。
+评估时，谷底频率和深度均取原频率网格上的最小点。全频 MAE 衡量整体拟合。S11 的关键窗口可结合谷深 MAE、P95 和谷底频率误差对比。每个窗口还报告频率误差 ≤ 0.1 GHz 且谷深误差 ≤ 2 dB 的联合达标数，以及仿真谷底 ≤ −40 dB 的样本的谷深 MAE。
 
 ```bash
 uv run --locked python evaluate.py --run-dir runs/s11_landmarks --data-dir datas --index 12

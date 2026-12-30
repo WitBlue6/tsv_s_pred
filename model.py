@@ -66,20 +66,100 @@ class CurveModel(nn.Module):
         return torch.stack((curves[:, 0], s11), dim=1)
 
 
+class WindowLandmarkHead(nn.Module):
+    """An independent MLP for each valley, conditioned on the geometry and frozen features."""
+
+    def __init__(self, n_windows):
+        super().__init__()
+        self.windows = nn.ModuleList(
+            nn.Sequential(nn.Linear(64 + len(INPUT_COLUMNS), 32), nn.SiLU(), nn.Linear(32, 14))
+            for _ in range(n_windows)
+        )
+
+    def forward(self, geometry, features):
+        inputs = torch.cat((geometry, features), dim=-1)
+        return torch.stack([head(inputs) for head in self.windows], dim=1)
+
+
+class AttentionLandmarkHead(nn.Module):
+    """Use six geometry tokens, a context token, and one query token per valley."""
+
+    def __init__(self, n_windows, output_size=14):
+        super().__init__()
+        width = 32
+        n_inputs = len(INPUT_COLUMNS)
+        self.geometry_weight = nn.Parameter(torch.empty(n_inputs, width))
+        self.geometry_bias = nn.Parameter(torch.empty(n_inputs, width))
+        self.queries = nn.Parameter(torch.empty(n_windows, width))
+        for parameter in (self.geometry_weight, self.geometry_bias, self.queries):
+            nn.init.normal_(parameter, std=0.15)
+        self.context = nn.Linear(64, width)
+        self.encoder = nn.TransformerEncoderLayer(
+            d_model=width, nhead=4, dim_feedforward=64, dropout=0.05,
+            activation="gelu", batch_first=True, norm_first=True,
+        )
+        self.readout = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, output_size))
+        nn.init.normal_(self.readout[-1].weight, std=0.02)
+        nn.init.zeros_(self.readout[-1].bias)
+
+    def forward(self, geometry, features):
+        geometry_tokens = geometry.unsqueeze(-1) * self.geometry_weight + self.geometry_bias
+        context = self.context(features).unsqueeze(1)
+        queries = self.queries.unsqueeze(0).expand(len(geometry), -1, -1)
+        encoded = self.encoder(torch.cat((geometry_tokens, context, queries), dim=1))
+        return self.readout(encoded[:, -self.queries.shape[0]:])
+
+
+class DepthResidualLandmarkHead(nn.Module):
+    """Use window MLPs for shape and position, with a dedicated depth correction."""
+
+    def __init__(self, n_windows, *, use_attention):
+        super().__init__()
+        self.windows = WindowLandmarkHead(n_windows)
+        if use_attention:
+            self.depth_attention = AttentionLandmarkHead(n_windows, output_size=1)
+        else:
+            self.depth_attention = None
+            self.depth_mlp = nn.Sequential(
+                nn.Linear(64 + len(INPUT_COLUMNS), 150), nn.SiLU(), nn.Linear(150, n_windows)
+            )
+            nn.init.normal_(self.depth_mlp[-1].weight, std=0.02)
+            nn.init.zeros_(self.depth_mlp[-1].bias)
+
+    def forward(self, geometry, features):
+        parameters = self.windows(geometry, features)
+        if self.depth_attention is not None:
+            correction = self.depth_attention(geometry, features)
+        else:
+            correction = self.depth_mlp(torch.cat((geometry, features), dim=-1)).unsqueeze(-1)
+        depth = parameters[..., 1:2] + correction
+        return torch.cat((parameters[..., :1], depth, parameters[..., 2:]), dim=-1)
+
+
 class ValleyLandmarkModel(nn.Module):
     """Replace eligible S11 windows with monotone profiles anchored to the frozen PCA model."""
 
-    def __init__(self, baseline, frequencies, windows):
+    def __init__(self, baseline, frequencies, windows, *, head_type="mlp"):
         super().__init__()
         self.baseline = baseline.requires_grad_(False).eval()
         self.windows = tuple(windows)
+        self.head_type = head_type
         n_windows = len(self.windows)
         self.register_buffer("frequencies", torch.as_tensor(frequencies, dtype=torch.float32))
         self.register_buffer("center_ref", torch.zeros(n_windows))
         self.register_buffer("center_scale", torch.ones(n_windows))
         self.register_buffer("depth_ref", torch.zeros(n_windows))
         self.register_buffer("knots", torch.tensor([0., .001, .008, .031, .125, .40, 1.]))
-        self.landmarks = nn.Sequential(nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, n_windows * 14))
+        if head_type == "mlp":
+            self.landmarks = nn.Sequential(nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, n_windows * 14))
+        elif head_type == "window-mlp":
+            self.landmarks = WindowLandmarkHead(n_windows)
+        elif head_type == "attention":
+            self.landmarks = AttentionLandmarkHead(n_windows)
+        elif head_type in {"depth-attention", "depth-mlp"}:
+            self.landmarks = DepthResidualLandmarkHead(n_windows, use_attention=head_type == "depth-attention")
+        else:
+            raise ValueError(f"Unknown landmark head: {head_type}.")
 
     def forward(self, inputs):
         curves, _, _ = self.predict_with_landmarks(inputs)
@@ -88,7 +168,11 @@ class ValleyLandmarkModel(nn.Module):
     def predict_with_landmarks(self, inputs):
         features = self.baseline.encode(inputs)
         base = self.baseline.decode(features)
-        parameters = self.landmarks(features).reshape(-1, len(self.windows), 14)
+        if self.head_type == "mlp":
+            parameters = self.landmarks(features).reshape(-1, len(self.windows), 14)
+        else:
+            geometry = (inputs - self.baseline.input_mean) / self.baseline.input_scale
+            parameters = self.landmarks(geometry, features)
         s11 = base[:, 1].clone()
         centers, depths = [], []
         for index, window in enumerate(self.windows):
@@ -136,14 +220,15 @@ def resolve_device(requested):
 def load_curve_model(path, device):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     version = checkpoint.get("format_version")
-    if version not in (1, 2, 3):
+    if version not in (1, 2, 3, 4):
         raise ValueError("Unsupported checkpoint format.")
     frequencies = checkpoint["frequencies_ghz"].numpy()
     windows = tuple(slice(start, stop) for start, stop in checkpoint.get("s11_valley_windows", ())) if version >= 2 else ()
     model = CurveModel(len(frequencies), tuple(checkpoint["ranks"]), s11_valley_windows=windows)
-    if version == 3:
+    if version in (3, 4):
         landmark_windows = tuple(slice(start, stop) for start, stop in checkpoint["landmark_windows"])
-        model = ValleyLandmarkModel(model, frequencies, landmark_windows)
+        head_type = checkpoint["landmark_head"] if version == 4 else "mlp"
+        model = ValleyLandmarkModel(model, frequencies, landmark_windows, head_type=head_type)
     model.load_state_dict(checkpoint["model_state"])
     return model.to(device).eval(), frequencies
 

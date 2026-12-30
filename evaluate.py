@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from data import CHANNELS, INPUT_COLUMNS, load_dataset
-from metrics import curve_metrics
+from metrics import VALLEY_TOLERANCES, curve_metrics
 from model import load_curve_model, predict_curves, resolve_device
 
 
@@ -104,7 +104,9 @@ def write_test_cases(keys, geometries, case_mae=None):
 
 
 def print_test_metrics(report, sample_count, stream):
+    frequency_limit, depth_limit = VALLEY_TOLERANCES
     print(f"Test set ({sample_count} cases)", file=stream)
+    print(f"  Joint pass limits: {frequency_limit:g} GHz and {depth_limit:g} dB", file=stream)
     for channel, scores in report.items():
         print(f"  {channel}: MAE {scores['mae_db']:.4f} dB, RMSE {scores['rmse_db']:.4f} dB", file=stream)
         for band, valley in scores["valleys"].items():
@@ -113,6 +115,11 @@ def print_test_metrics(report, sample_count, stream):
                   f"P95 {valley['frequency_p95_ghz']:.3f} GHz", file=stream)
             print(f"      Valley depth error: MAE {valley['depth_mae_db']:.3f} dB, "
                   f"P95 {valley['depth_p95_db']:.3f} dB", file=stream)
+            print(f"      Joint pass: {valley['joint_pass_count']}/{sample_count}", file=stream)
+            deep_error = valley["deep_depth_mae_db"]
+            if deep_error is not None:
+                print(f"      Depth MAE for true minima <= -40 dB: {deep_error:.3f} dB "
+                      f"({valley['deep_case_count']} cases)", file=stream)
             print(f"      Extra-valley cases: {valley['extra_valley_cases']}/{sample_count}", file=stream)
 
 
@@ -136,7 +143,7 @@ def run_evaluation(args):
     predicted = predict_curves(model, geometries)
     if not np.isfinite(predicted).all():
         raise ValueError("The checkpoint produced a nonfinite prediction.")
-    report = curve_metrics(frequencies, predicted, actual)
+    report = curve_metrics(frequencies, predicted, actual, valley_tolerances=VALLEY_TOLERANCES)
     if args.list_cases:
         write_test_cases(keys, geometries, np.abs(predicted - actual).mean(axis=-1))
         sys.stdout.flush()
