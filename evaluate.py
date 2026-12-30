@@ -166,7 +166,7 @@ def run_evaluation(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-dir", type=Path, default=Path("runs/baseline"), help="Contains best.pt and split.csv")
+    parser.add_argument("--run-dir", type=Path, default=Path("runs/neural_refine"), help="Contains best.pt and split.csv")
     parser.add_argument("--data-dir", type=Path, default=Path("datas"), help="The original simulation data directory")
     parser.add_argument("--device", default="cpu", help="auto, cpu, cuda, cuda:N, or mps")
     parser.add_argument("--output", type=Path, help="Base PNG path with _S21 and _S11 appended to the name")

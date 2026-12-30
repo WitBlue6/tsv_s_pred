@@ -45,8 +45,7 @@ ID,0.1GHz_dB,0.2GHz_dB,0.3GHz_dB
 ## 3. 一阶段联合训练
 
 ```bash
-uv run --locked python train_valleys.py --from-scratch --data-dir datas \
-  --curve-model neural-refine --valley-loss base \
+uv run --locked python train_valleys.py --data-dir datas \
   --val-size 50 --test-size 50 --epochs 400 --seed 42 \
   --device auto --out-dir runs/neural_refine
 ```
@@ -55,7 +54,6 @@ uv run --locked python train_valleys.py --from-scratch --data-dir datas \
 
 - **数据划分** 按批次比例抽取 50 组验证、50 组测试，其余用于训练。去重后有 500 组时，划分为 400/50/50。要复用同一划分，传入 `--split-file runs/previous_run/split.csv`。
 - **设备与输出** `--device auto` 优先使用 CUDA，否则使用 CPU。每次训练使用一个新的 `--out-dir`。
-- **可调项** `--s21-loss-weight` 调整 S21 曲线损失权重，默认为 1。可用 `--anchor-weight 0.1` 额外监督重建前的 S11 基线，默认权重为 0。
 
 | 运行产物 | 内容 |
 | --- | --- |
@@ -126,7 +124,7 @@ def forward(x):                                         # [B, 6]
 
 ## 损失函数
 
-`--valley-loss base` 使用以下四项。它们都使用 Smooth L1，`beta=0.5`。
+训练损失由以下四项组成。它们都使用 Smooth L1，`beta=0.5`。
 
 | 损失项 | 权重 | 计算方式 |
 | --- | --- | --- |
@@ -135,4 +133,6 @@ def forward(x):                                         # [B, 6]
 | 谷底频率 | 0.025 | 仿真谷底附近三个点在功率域做二次插值，位置误差除以 0.1 GHz |
 | 谷深 | 0.02 | 预测和仿真各自在原频率网格上取最低 dB 值，误差除以 3 dB |
 
-最佳权重由验证集的谷底频率 MAE、谷深 MAE 与 S11 全频 MAE 的组合指标选出。用 `--valley-loss tail` 可额外加权每个窗口中谷深误差最大的四分之一工况，用 `--valley-loss joint` 可增加频率和谷深联合达标的可微损失。 [训练实现](train_valleys.py)
+最佳权重由验证集的谷底频率 MAE、谷深 MAE 与 S11 全频 MAE 的组合指标选出。[训练实现](train_valleys.py)
+
+已有的全频点 `neural-refine` 权重可直接用于评估和预测。

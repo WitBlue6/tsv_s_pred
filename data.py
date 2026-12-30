@@ -171,22 +171,6 @@ def fit_curve_scaling(inputs, curves):
     }
 
 
-def fit_preprocessing(inputs, curves, ranks):
-    n_cases, _, n_frequencies = curves.shape
-    max_rank = min(n_cases - 1, n_frequencies)
-    if any(rank < 1 or rank > max_rank for rank in ranks):
-        raise ValueError(f"Each PCA rank must be between 1 and {max_rank} for this training set.")
-
-    buffers = fit_curve_scaling(inputs, curves)
-    centered = curves - buffers["curve_mean"]
-    for index, (channel, rank) in enumerate(zip(CHANNELS, ranks)):
-        _, singular_values, basis = np.linalg.svd(centered[:, index], full_matrices=False)
-        coefficient_scale = singular_values[:rank] / np.sqrt(n_cases)
-        # Folding the coefficient scale into the basis lets each head predict standardized scores.
-        buffers[f"{channel.lower()}_decoder"] = coefficient_scale[:, None] * basis[:rank]
-    return buffers
-
-
 def write_predictions(path, keys, inputs, frequencies, predicted, measured=None):
     with path.open("x", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
