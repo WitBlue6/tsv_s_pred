@@ -29,6 +29,14 @@ def valley_slices(frequencies, channel):
             yield low, high, slice(start, stop)
 
 
+def count_valleys(curves):
+    counts = []
+    for slope in np.diff(curves, axis=1):
+        steps = slope[slope != 0]
+        counts.append(np.count_nonzero((steps[:-1] < 0) & (steps[1:] > 0)))
+    return np.asarray(counts)
+
+
 def curve_metrics(frequencies, predicted, measured):
     metrics = {}
     for index, channel in enumerate(CHANNELS):
@@ -46,6 +54,7 @@ def curve_metrics(frequencies, predicted, measured):
                 "frequency_p95_ghz": float(np.quantile(frequency_error, 0.95)),
                 "depth_mae_db": float(depth_error.mean()),
                 "depth_p95_db": float(np.quantile(depth_error, 0.95)),
+                "extra_valley_cases": int(np.count_nonzero(count_valleys(estimated_band) > count_valleys(true_band))),
             }
         metrics[channel] = {
             "mae_db": float(np.abs(error).mean()),

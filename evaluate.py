@@ -113,6 +113,7 @@ def print_test_metrics(report, sample_count, stream):
                   f"P95 {valley['frequency_p95_ghz']:.3f} GHz", file=stream)
             print(f"      Valley depth error: MAE {valley['depth_mae_db']:.3f} dB, "
                   f"P95 {valley['depth_p95_db']:.3f} dB", file=stream)
+            print(f"      Extra-valley cases: {valley['extra_valley_cases']}/{sample_count}", file=stream)
 
 
 def run_evaluation(args):

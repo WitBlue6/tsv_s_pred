@@ -8,9 +8,21 @@ from torch import nn
 from data import CHANNELS, INPUT_COLUMNS, fit_preprocessing
 
 
+def project_single_valley(curves):
+    # Raise secondary dips to preserve monotonicity on each side of the interior minimum.
+    positions = torch.arange(curves.shape[-1], device=curves.device)
+    center = curves[:, 1:-1].argmin(dim=1, keepdim=True) + 1
+    on_left = positions <= center
+    left = curves.masked_fill(~on_left, -torch.inf)
+    left = left.flip((-1,)).cummax(dim=1).values.flip((-1,))
+    right = curves.masked_fill(positions < center, -torch.inf).cummax(dim=1).values
+    return torch.where(on_left, left, right)
+
+
 class CurveModel(nn.Module):
-    def __init__(self, n_frequencies: int, ranks: tuple[int, int]):
+    def __init__(self, n_frequencies: int, ranks: tuple[int, int], *, s11_valley_windows=()):
         super().__init__()
+        self.s11_valley_windows = tuple(s11_valley_windows)
         n_inputs = len(INPUT_COLUMNS)
         self.backbone = nn.Sequential(
             nn.Linear(n_inputs, 64), nn.SiLU(),
@@ -27,8 +39,8 @@ class CurveModel(nn.Module):
         self.register_buffer("s11_decoder", torch.zeros(ranks[1], n_frequencies))
 
     @classmethod
-    def from_training_data(cls, inputs, curves, ranks):
-        model = cls(curves.shape[-1], ranks)
+    def from_training_data(cls, inputs, curves, ranks, *, s11_valley_windows=()):
+        model = cls(curves.shape[-1], ranks, s11_valley_windows=s11_valley_windows)
         for name, values in fit_preprocessing(inputs, curves, ranks).items():
             model.get_buffer(name).copy_(torch.as_tensor(values, dtype=torch.float32))
         return model
@@ -37,7 +49,14 @@ class CurveModel(nn.Module):
         features = self.backbone((geometries - self.input_mean) / self.input_scale)
         s21 = self.s21_head(features) @ self.s21_decoder
         s11 = self.s11_head(features) @ self.s11_decoder
-        return torch.stack((s21, s11), dim=1) + self.curve_mean
+        curves = torch.stack((s21, s11), dim=1) + self.curve_mean
+        if not self.s11_valley_windows:
+            return curves
+
+        s11 = curves[:, 1].clone()
+        for window in self.s11_valley_windows:
+            s11[:, window] = project_single_valley(curves[:, 1, window])
+        return torch.stack((curves[:, 0], s11), dim=1)
 
 
 def resolve_device(requested):
@@ -53,10 +72,12 @@ def resolve_device(requested):
 
 def load_curve_model(path, device):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    if checkpoint.get("format_version") != 1:
+    version = checkpoint.get("format_version")
+    if version not in (1, 2):
         raise ValueError("Unsupported checkpoint format.")
     frequencies = checkpoint["frequencies_ghz"].numpy()
-    model = CurveModel(len(frequencies), tuple(checkpoint["ranks"]))
+    windows = tuple(slice(start, stop) for start, stop in checkpoint["s11_valley_windows"]) if version == 2 else ()
+    model = CurveModel(len(frequencies), tuple(checkpoint["ranks"]), s11_valley_windows=windows)
     model.load_state_dict(checkpoint["model_state"])
     return model.to(device).eval(), frequencies
 

@@ -75,11 +75,11 @@ CUDA_VISIBLE_DEVICES=0 uv run --locked python train.py \
 - **PCA** 可用 `--s21-components` 和 `--s11-components` 调整。每个分量数上限取训练样本数减一与频点数中的较小值。
 - **训练** 损失在解码后的 dB 曲线上计算，两条曲线的误差分别归一化，陷波频带的频点权重为普通频点的两倍。用验证集损失选择权重和早停，再报告独立测试误差。
 
-可用 `--s11-depth-weight` 加入 S11 谷深损失，默认权重为 `0`。启用后，每个完整的 S11 陷波窗口分别取预测和仿真曲线的最小 dB 值，对归一化后的差计算 Smooth L1，再按指定权重加到全频损失中。训练和验证使用同一损失。比较两个训练结果时，可以同时看谷深 MAE、P95 和谷底频率误差。
+S11 谷底局部损失默认权重为 `0.02`，可用 `--s11-local-weight` 调整。它在仿真谷底及其相邻两个频点计算误差，三个频点的权重比例为 1:2:1。对训练曲线在谷底两侧均单调的窗口，模型在训练和推理时都将输出约束为先下降后上升。该约束随 checkpoint 保存。`--s11-local-weight 0` 恢复原始全频损失和 PCA 输出。旧参数名 `--s11-depth-weight` 可作为局部损失权重的别名。
 
 ```bash
 uv run --locked python train.py --data-dir datas --device cpu \
-  --s11-depth-weight 0.02 --out-dir runs/s11_depth
+  --s11-local-weight 0.02 --out-dir runs/s11_local
 ```
 
 | 产物 | 用途 |
@@ -102,7 +102,7 @@ uv run --locked python evaluate.py --run-dir runs/baseline --data-dir datas --li
 uv run --locked python evaluate.py --run-dir runs/baseline --data-dir datas --index 1
 ```
 
-`--list-cases` 用当前权重重算全测试集的 MAE、RMSE、分频带 MAE，以及各陷波的谷底频率和谷深误差（MAE 和 P95）。清单含每组的 `S21_MAE_dB` 和 `S11_MAE_dB`。清单写到标准输出，汇总写到标准错误，便于用 `> cases.csv` 单独保存清单。
+`--list-cases` 用当前权重重算全测试集的 MAE、RMSE、分频带 MAE，以及各陷波的谷底频率和谷深误差（MAE 和 P95）。汇总还统计每个窗口中预测谷数超过仿真谷数的工况。清单含每组的 `S21_MAE_dB` 和 `S11_MAE_dB`。清单写到标准输出，汇总写到标准错误，便于用 `> cases.csv` 单独保存清单。
 
 每组工况生成两张 PNG 图，默认保存为训练目录下的 `test_case_01_S21.png` 和 `test_case_01_S11.png`。每张图在同一个坐标轴上绘制全频曲线，蓝色实线为仿真值，橙色实线为模型预测值。用 `--output plots/comparison.png` 可保存为 `plots/comparison_S21.png` 和 `plots/comparison_S11.png`。如果列表中有 `batch_01` 下的 `R026`，也可以用 `--case batch_01 R026` 选择。先看全频 MAE 和 RMSE，再看各陷波窗口的谷底频率和谷深误差。频带定义见 [metrics.py](metrics.py)。
 

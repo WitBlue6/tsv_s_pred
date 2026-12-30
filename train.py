@@ -26,19 +26,35 @@ def write_split(path, dataset, splits):
             writer.writerows((name, *dataset.keys[index]) for index in indices)
 
 
-def weighted_loss(predicted, measured, scales, weights, *, s11_depth_weight=0.0, s11_windows=()):
+def weighted_loss(predicted, measured, scales, weights, *, s11_local_weight=0.0, s11_windows=()):
     error = (predicted - measured) / scales[None, :, None]
     point_loss = F.smooth_l1_loss(error, torch.zeros_like(error), beta=0.5, reduction="none")
     curve_loss = (point_loss * weights).mean()
-    if s11_depth_weight == 0:
+    if s11_local_weight == 0:
         return curve_loss
 
-    depth_errors = torch.stack([
-        predicted[:, 1, window].amin(dim=1) - measured[:, 1, window].amin(dim=1)
-        for window in s11_windows
-    ], dim=1) / scales[1]
-    depth_loss = F.smooth_l1_loss(depth_errors, torch.zeros_like(depth_errors), beta=0.5)
-    return curve_loss + s11_depth_weight * depth_loss
+    neighbors = torch.arange(-1, 2, device=predicted.device)
+    local_terms = []
+    for window in s11_windows:
+        center = measured[:, 1, window].argmin(dim=1, keepdim=True)
+        indices = (center + neighbors).clamp(0, window.stop - window.start - 1)
+        local_terms.append(point_loss[:, 1, window].gather(1, indices))
+    local_weights = point_loss.new_tensor((0.25, 0.5, 0.25))
+    local_loss = (torch.stack(local_terms, dim=1) * local_weights).sum(dim=-1).mean()
+    return curve_loss + s11_local_weight * local_loss
+
+
+def single_valley_windows(s11_curves, windows):
+    eligible = []
+    for window in windows:
+        band = s11_curves[:, window]
+        bottom = band.argmin(axis=1)
+        slopes = np.diff(band, axis=1)
+        on_left = np.arange(slopes.shape[1]) < bottom[:, None]
+        interior = (bottom > 0) & (bottom < band.shape[1] - 1)
+        if interior.all() and np.where(on_left, slopes <= 0, slopes >= 0).all():
+            eligible.append(window)
+    return tuple(eligible)
 
 
 def train_epoch(model, inputs, targets, batch_size, weights, optimizer, *, loss_fn=weighted_loss):
@@ -57,7 +73,8 @@ def train_epoch(model, inputs, targets, batch_size, weights, optimizer, *, loss_
 def save_checkpoint(path, model, frequencies, ranks, epoch):
     temporary = path.with_suffix(".tmp")
     torch.save({
-        "format_version": 1,
+        "format_version": 2 if model.s11_valley_windows else 1,
+        "s11_valley_windows": [[window.start, window.stop] for window in model.s11_valley_windows],
         "ranks": list(ranks),
         "frequencies_ghz": torch.from_numpy(frequencies),
         "model_state": model.state_dict(),
@@ -71,17 +88,21 @@ def run_training(args):
     torch.set_num_threads(args.threads)
     device = resolve_device(args.device)
     dataset = load_dataset(args.data_dir)
-    loss_fn = weighted_loss
-    if args.s11_depth_weight > 0:
-        windows = tuple(window for _, _, window in valley_slices(dataset.frequencies, "S11"))
-        if not windows:
-            raise ValueError("S11 depth loss requires a complete S11 valley window with at least three frequencies.")
-        loss_fn = partial(weighted_loss, s11_depth_weight=args.s11_depth_weight, s11_windows=windows)
-
     splits = split_dataset(dataset, args.val_size, args.test_size, args.seed)
     train_rows = splits["train"]
+    loss_fn = weighted_loss
+    constrained_windows = ()
+    if args.s11_local_weight > 0:
+        windows = tuple(window for _, _, window in valley_slices(dataset.frequencies, "S11"))
+        if not windows:
+            raise ValueError("S11 local loss requires a complete S11 valley window with at least three frequencies.")
+        loss_fn = partial(weighted_loss, s11_local_weight=args.s11_local_weight, s11_windows=windows)
+        constrained_windows = single_valley_windows(dataset.curves[train_rows, 1], windows)
+
     ranks = (args.s21_components, args.s11_components)
-    model = CurveModel.from_training_data(dataset.inputs[train_rows], dataset.curves[train_rows], ranks)
+    model = CurveModel.from_training_data(
+        dataset.inputs[train_rows], dataset.curves[train_rows], ranks, s11_valley_windows=constrained_windows,
+    )
     model.to(device)
 
     inputs = {
@@ -100,8 +121,9 @@ def run_training(args):
     counts = {name: len(indices) for name, indices in splits.items()}
     print(f"Device {device} | {len(dataset.frequencies)} frequencies | {dataset.duplicates} duplicate rows removed")
     print(f"Split {counts} | S21/S11 PCA ranks {ranks}", flush=True)
-    if args.s11_depth_weight > 0:
-        print(f"S11 depth loss weight {args.s11_depth_weight:g} across {len(windows)} windows", flush=True)
+    if args.s11_local_weight > 0:
+        print(f"S11 local loss weight {args.s11_local_weight:g} across {len(windows)} windows | "
+              f"single-valley constraint in {len(constrained_windows)} windows", flush=True)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=args.lr * 0.05)
@@ -174,8 +196,10 @@ def main():
     parser.add_argument("--test-size", type=int, default=50)
     parser.add_argument("--s21-components", type=int, default=8)
     parser.add_argument("--s11-components", type=int, default=48)
-    parser.add_argument("--s11-depth-weight", type=float, default=0.0,
-                        help="Weight for the S11 window-minimum loss (default: 0)")
+    parser.add_argument(
+        "--s11-local-weight", "--s11-depth-weight", dest="s11_local_weight", type=float, default=0.02,
+        help="Weight for S11 loss near the measured valleys (default: 0.02, 0 disables local loss and constraint)",
+    )
     parser.add_argument("--epochs", type=int, default=600)
     parser.add_argument("--patience", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -188,8 +212,8 @@ def main():
         parser.error("epochs, patience, batch size, and threads must be positive.")
     if not math.isfinite(args.lr) or args.lr <= 0 or args.seed < 0:
         parser.error("Learning rate must be finite and positive, and the seed must be nonnegative.")
-    if not math.isfinite(args.s11_depth_weight) or args.s11_depth_weight < 0:
-        parser.error("S11 depth loss weight must be finite and nonnegative.")
+    if not math.isfinite(args.s11_local_weight) or args.s11_local_weight < 0:
+        parser.error("S11 local loss weight must be finite and nonnegative.")
     try:
         run_training(args)
     except (OSError, ValueError) as error:
