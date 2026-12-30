@@ -90,6 +90,18 @@ uv run --locked python train.py --data-dir datas --device cpu \
 | `metrics.json` | 验证集和测试集的 MAE、RMSE 及陷波误差 |
 | `test_predictions.csv` | 测试集每组几何在每个频点的预测值和仿真值 |
 
+### 训练 S11 谷底参数头
+
+准备一个已有的 PCA 训练目录，再运行 `train_valleys.py`。它读取基线的 `best.pt` 和 `split.csv`，沿用原数据和划分并冻结基线权重。新增输出头学习谷底频率、深度和两侧形状。S21 和 S11 窗口外的曲线由基线提供。每个启用的 S11 窗口使用单调的两侧曲线与基线端点连接。
+
+```bash
+uv run --locked python train_valleys.py --base-run runs/s11_local \
+  --data-dir datas --device cpu --out-dir runs/s11_landmarks
+uv run --locked python evaluate.py --run-dir runs/s11_landmarks --index 12
+```
+
+新 checkpoint 可以直接用于下文的评估和预测命令。训练选用验证集频率误差、谷深误差和全频 MAE 的组合，重点评估训练集中位谷深达到 −20 dB 的窗口。
+
 ## 4. 用已有权重评估并绘图
 
 将 `--run-dir` 指向含有 `best.pt` 和 `split.csv` 的训练目录，并用 `--data-dir` 指向原始数据。脚本沿用保存的测试划分，打印全测试集指标，并为所选工况绘制仿真值与预测值的对比。

@@ -1,6 +1,8 @@
-"""The shared MLP and two fixed PCA decoders."""
+"""PCA and landmark decoders for S-parameter curves."""
 
 from __future__ import annotations
+
+import math
 
 import torch
 from torch import nn
@@ -45,8 +47,13 @@ class CurveModel(nn.Module):
             model.get_buffer(name).copy_(torch.as_tensor(values, dtype=torch.float32))
         return model
 
+    def encode(self, geometries):
+        return self.backbone((geometries - self.input_mean) / self.input_scale)
+
     def forward(self, geometries):
-        features = self.backbone((geometries - self.input_mean) / self.input_scale)
+        return self.decode(self.encode(geometries))
+
+    def decode(self, features):
         s21 = self.s21_head(features) @ self.s21_decoder
         s11 = self.s11_head(features) @ self.s11_decoder
         curves = torch.stack((s21, s11), dim=1) + self.curve_mean
@@ -57,6 +64,62 @@ class CurveModel(nn.Module):
         for window in self.s11_valley_windows:
             s11[:, window] = project_single_valley(curves[:, 1, window])
         return torch.stack((curves[:, 0], s11), dim=1)
+
+
+class ValleyLandmarkModel(nn.Module):
+    """Replace eligible S11 windows with monotone profiles anchored to the frozen PCA model."""
+
+    def __init__(self, baseline, frequencies, windows):
+        super().__init__()
+        self.baseline = baseline.requires_grad_(False).eval()
+        self.windows = tuple(windows)
+        n_windows = len(self.windows)
+        self.register_buffer("frequencies", torch.as_tensor(frequencies, dtype=torch.float32))
+        self.register_buffer("center_ref", torch.zeros(n_windows))
+        self.register_buffer("center_scale", torch.ones(n_windows))
+        self.register_buffer("depth_ref", torch.zeros(n_windows))
+        self.register_buffer("knots", torch.tensor([0., .001, .008, .031, .125, .40, 1.]))
+        self.landmarks = nn.Sequential(nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, n_windows * 14))
+
+    def forward(self, inputs):
+        curves, _, _ = self.predict_with_landmarks(inputs)
+        return curves
+
+    def predict_with_landmarks(self, inputs):
+        features = self.baseline.encode(inputs)
+        base = self.baseline.decode(features)
+        parameters = self.landmarks(features).reshape(-1, len(self.windows), 14)
+        s11 = base[:, 1].clone()
+        centers, depths = [], []
+        for index, window in enumerate(self.windows):
+            frequencies = self.frequencies[window]
+            params = parameters[:, index]
+            center = self.center_ref[index] + self.center_scale[index] * params[:, 0]
+            center = center.clamp(frequencies[1], frequencies[-2])
+            left_db, right_db = base[:, 1, window.start], base[:, 1, window.stop - 1]
+            bottom_db = self.depth_ref[index] + 8 * params[:, 1]
+            bottom_db = torch.minimum(bottom_db, torch.minimum(left_db, right_db) - 0.1)
+
+            on_left = frequencies[None, :] <= center[:, None]
+            extent = torch.where(on_left, center[:, None] - frequencies[0], frequencies[-1] - center[:, None])
+            distance = ((frequencies[None, :] - center[:, None]) / extent).square()
+            # Positive, normalized ramp weights make power increase away from the center.
+            ramps = ((distance[..., None] - self.knots[:-1]) / self.knots.diff()).clamp(0, 1)
+            side_weights = params[:, 2:].reshape(-1, 2, 6).softmax(dim=-1)
+            weights = torch.where(on_left[..., None], side_weights[:, 0, None], side_weights[:, 1, None])
+            growth = (ramps * weights).sum(dim=-1)
+            edge_db = torch.where(on_left, left_db[:, None], right_db[:, None])
+            bottom_power = torch.exp((math.log(10) / 10) * bottom_db[:, None])
+            edge_power = torch.exp((math.log(10) / 10) * edge_db)
+            power = bottom_power + (edge_power - bottom_power) * growth
+            profile = 10 * power.clamp_min(1e-12).log10()
+            # Use the matching endpoint values exactly on the sampled grid.
+            profile = torch.cat((left_db[:, None], profile[:, 1:-1], right_db[:, None]), dim=1)
+            s11[:, window] = profile
+            centers.append(center)
+            depths.append(profile.amin(dim=1))
+
+        return torch.stack((base[:, 0], s11), dim=1), torch.stack(centers, dim=1), torch.stack(depths, dim=1)
 
 
 def resolve_device(requested):
@@ -73,11 +136,14 @@ def resolve_device(requested):
 def load_curve_model(path, device):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     version = checkpoint.get("format_version")
-    if version not in (1, 2):
+    if version not in (1, 2, 3):
         raise ValueError("Unsupported checkpoint format.")
     frequencies = checkpoint["frequencies_ghz"].numpy()
-    windows = tuple(slice(start, stop) for start, stop in checkpoint["s11_valley_windows"]) if version == 2 else ()
+    windows = tuple(slice(start, stop) for start, stop in checkpoint.get("s11_valley_windows", ())) if version >= 2 else ()
     model = CurveModel(len(frequencies), tuple(checkpoint["ranks"]), s11_valley_windows=windows)
+    if version == 3:
+        landmark_windows = tuple(slice(start, stop) for start, stop in checkpoint["landmark_windows"])
+        model = ValleyLandmarkModel(model, frequencies, landmark_windows)
     model.load_state_dict(checkpoint["model_state"])
     return model.to(device).eval(), frequencies
 
@@ -85,9 +151,10 @@ def load_curve_model(path, device):
 @torch.inference_mode()
 def predict_curves(model, geometries, batch_size=128):
     predictions = []
+    device = next(model.parameters()).device
     for start in range(0, len(geometries), batch_size):
         batch = torch.as_tensor(
-            geometries[start:start + batch_size], dtype=torch.float32, device=model.input_mean.device,
+            geometries[start:start + batch_size], dtype=torch.float32, device=device,
         )
         predictions.append(model(batch).cpu())
     return torch.cat(predictions).numpy()

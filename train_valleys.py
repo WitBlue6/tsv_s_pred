@@ -1,0 +1,211 @@
+"""Train a single-valley S11 landmark decoder on a frozen PCA checkpoint."""
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from data import load_dataset, write_predictions
+from metrics import curve_metrics, frequency_weights, valley_slices
+from model import CurveModel, ValleyLandmarkModel, load_curve_model, predict_curves, resolve_device
+from train import single_valley_windows, weighted_loss, write_split
+
+
+def read_splits(path, dataset):
+    positions = {key: index for index, key in enumerate(dataset.keys)}
+    splits = {"train": [], "validation": [], "test": []}
+    seen = set()
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not {"split", "batch", "ID"}.issubset(reader.fieldnames or ()):
+            raise ValueError(f"{path}: expected split, batch, and ID columns.")
+        for row in reader:
+            key = (row["batch"], row["ID"])
+            if row["split"] not in splits or key in seen or key not in positions:
+                raise ValueError(f"{path}: invalid or unmatched split entry {key}. Use the original data directory.")
+            seen.add(key)
+            splits[row["split"]].append(positions[key])
+    if seen != set(positions) or any(not indices for indices in splits.values()):
+        raise ValueError("The baseline split must cover the original data with nonempty train, validation, and test sets.")
+    return {name: np.asarray(indices, dtype=np.int64) for name, indices in splits.items()}
+
+
+def landmark_targets(frequencies, s11, windows):
+    minima = np.stack([s11[:, window].argmin(axis=1) + window.start for window in windows], axis=1)
+    rows = np.arange(len(s11))[:, None]
+    depths = s11[rows, minima]
+    power = 10 ** (s11 / 10)
+    left = np.maximum(minima - 1, 0)
+    right = np.minimum(minima + 1, len(frequencies) - 1)
+    left_step = frequencies[minima] - frequencies[left]
+    right_step = frequencies[right] - frequencies[minima]
+    left_slope = np.divide(power[rows, minima] - power[rows, left], left_step,
+                           out=np.zeros_like(depths), where=left_step > 0)
+    right_slope = np.divide(power[rows, right] - power[rows, minima], right_step,
+                            out=np.zeros_like(depths), where=right_step > 0)
+    slope_delta = right_slope - left_slope
+    gradient = right_step * left_slope + left_step * right_slope
+    correction = np.divide(gradient, 2 * slope_delta, out=np.zeros_like(depths),
+                           where=(slope_delta > 0) & (left_step > 0) & (right_step > 0))
+    centers = frequencies[minima] - np.clip(correction, -right_step, left_step)
+    return minima, centers, depths
+
+
+def validation_score(predicted, target, frequencies, indices, depths, windows, priority):
+    terms = []
+    for index in priority:
+        window = windows[index]
+        estimate, local_index = predicted[:, 1, window].min(dim=1)
+        frequency_error = (frequencies[local_index + window.start] - frequencies[indices[:, index]]).abs()
+        depth_error = (estimate - depths[:, index]).abs()
+        terms.append(frequency_error.mean() / 0.1 + depth_error.mean() / 3)
+    full_mae = (predicted[:, 1] - target[:, 1]).abs().mean()
+    return (torch.stack(terms).mean() + 0.25 * full_mae / 0.15).item()
+
+
+def run_training(args):
+    torch.manual_seed(args.seed)
+    torch.set_num_threads(args.threads)
+    device = resolve_device(args.device)
+    dataset = load_dataset(args.data_dir)
+    splits = read_splits(args.base_run / "split.csv", dataset)
+    train_rows = splits["train"]
+    baseline, frequencies = load_curve_model(args.base_run / "best.pt", torch.device("cpu"))
+    if not isinstance(baseline, CurveModel) or not np.array_equal(dataset.frequencies, frequencies):
+        raise ValueError("A PCA checkpoint and its original frequency grid are required.")
+    windows = tuple(window for _, _, window in valley_slices(frequencies, "S11"))
+    windows = single_valley_windows(dataset.curves[train_rows, 1], windows)
+    if not windows:
+        raise ValueError("The baseline data must have a complete, single-valley S11 window.")
+
+    minimum_indices, centers, depths = landmark_targets(frequencies, dataset.curves[:, 1], windows)
+    centers = torch.as_tensor(centers, dtype=torch.float32)
+    depths = torch.as_tensor(depths, dtype=torch.float32)
+    priority = np.flatnonzero(np.median(depths[train_rows].numpy(), axis=0) <= -20).tolist()
+    priority = priority or list(range(len(windows)))
+    model = ValleyLandmarkModel(baseline, frequencies, windows)
+    model.center_ref.copy_(centers[train_rows].mean(0))
+    model.center_scale.copy_(centers[train_rows].std(0, correction=0 if len(train_rows) < 2 else 1).clamp_min(0.01))
+    model.depth_ref.copy_(depths[train_rows].mean(0) - 3)
+    model.to(device)
+
+    inputs = torch.as_tensor(dataset.inputs, dtype=torch.float32, device=device)
+    target = torch.as_tensor(dataset.curves, dtype=torch.float32, device=device)
+    centers, depths = centers.to(device), depths.to(device)
+    minimum_indices = torch.as_tensor(minimum_indices, device=device)
+    training = torch.as_tensor(train_rows, device=device)
+    validation = torch.as_tensor(splits["validation"], device=device)
+    weights = torch.from_numpy(frequency_weights(frequencies)).to(device)
+    optimizer = torch.optim.AdamW(model.landmarks.parameters(), lr=args.lr, weight_decay=1e-4)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=args.lr * 0.015)
+
+    args.out_dir.mkdir(parents=True, exist_ok=False)
+    write_split(args.out_dir / "split.csv", dataset, splits)
+    print(f"Device {device} | {len(windows)} S11 landmark windows | baseline {args.base_run}", flush=True)
+    checkpoint = args.out_dir / "best.pt"
+    best_score, best_epoch = math.inf, 0
+    with (args.out_dir / "history.csv").open("x", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("epoch", "train_loss", "validation_score", "learning_rate"))
+        for epoch in range(1, args.epochs + 1):
+            model.train()
+            total_loss = torch.zeros((), device=device)
+            order = training[torch.randperm(len(training), device=device)]
+            for batch in order.split(args.batch_size):
+                optimizer.zero_grad(set_to_none=True)
+                predicted, valley_centers, valley_depths = model.predict_with_landmarks(inputs[batch])
+                base_loss = weighted_loss(predicted, target[batch], baseline.curve_scale, weights,
+                                          s11_local_weight=0.02, s11_windows=windows)
+                frequency_error = (valley_centers - centers[batch]) / 0.1
+                depth_error = (valley_depths - depths[batch]) / 3
+                loss = (base_loss
+                        + 0.025 * F.smooth_l1_loss(frequency_error, torch.zeros_like(frequency_error), beta=0.5)
+                        + 0.02 * F.smooth_l1_loss(depth_error, torch.zeros_like(depth_error), beta=0.5))
+                loss.backward()
+                optimizer.step()
+                total_loss += loss.detach() * len(batch)
+
+            model.eval()
+            with torch.inference_mode():
+                score = validation_score(model(inputs[validation]), target[validation], model.frequencies,
+                                         minimum_indices[validation], depths[validation], windows, priority)
+            train_loss = (total_loss / len(training)).item()
+            if not math.isfinite(score) or not math.isfinite(train_loss):
+                raise ValueError(f"Nonfinite loss at epoch {epoch}.")
+            writer.writerow((epoch, train_loss, score, optimizer.param_groups[0]["lr"]))
+            stream.flush()
+            if score < best_score:
+                best_score, best_epoch = score, epoch
+                temporary = checkpoint.with_suffix(".tmp")
+                torch.save({
+                    "format_version": 3,
+                    "ranks": [baseline.s21_decoder.shape[0], baseline.s11_decoder.shape[0]],
+                    "frequencies_ghz": torch.from_numpy(frequencies),
+                    "s11_valley_windows": [[w.start, w.stop] for w in baseline.s11_valley_windows],
+                    "landmark_windows": [[w.start, w.stop] for w in windows],
+                    "model_state": model.state_dict(),
+                    "epoch": epoch,
+                }, temporary)
+                temporary.replace(checkpoint)
+            if epoch == 1 or epoch % 25 == 0:
+                print(f"Epoch {epoch:4d} | train {train_loss:.5f} | validation {score:.5f}", flush=True)
+            if epoch - best_epoch >= args.patience:
+                print(f"Early stopping at epoch {epoch}.", flush=True)
+                break
+            schedule.step()
+
+    model, _ = load_curve_model(checkpoint, device)
+    report = {
+        "arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
+        "device": str(device),
+        "num_frequencies": len(frequencies),
+        "split_sizes": {name: len(indices) for name, indices in splits.items()},
+        "best_epoch": best_epoch,
+        "best_validation_score": best_score,
+    }
+    for name in ("validation", "test"):
+        rows = splits[name]
+        actual = dataset.curves[rows]
+        predicted = predict_curves(model, dataset.inputs[rows])
+        report[name] = curve_metrics(frequencies, predicted, actual)
+        if name == "test":
+            write_predictions(args.out_dir / "test_predictions.csv", [dataset.keys[i] for i in rows],
+                              dataset.inputs[rows], frequencies, predicted, actual)
+
+    with (args.out_dir / "metrics.json").open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    print(f"Best epoch {best_epoch}; test S11 MAE {report['test']['S11']['mae_db']:.4f} dB")
+    print(f"Results: {args.out_dir.resolve()}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-run", required=True, type=Path, help="PCA training directory with best.pt and split.csv")
+    parser.add_argument("--data-dir", type=Path, default=Path("datas"))
+    parser.add_argument("--out-dir", type=Path, default=Path("runs/s11_landmarks"))
+    parser.add_argument("--epochs", type=int, default=400)
+    parser.add_argument("--patience", type=int, default=80)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N, or mps")
+    parser.add_argument("--threads", type=int, default=2)
+    args = parser.parse_args()
+    if min(args.epochs, args.patience, args.batch_size, args.threads) < 1:
+        parser.error("Epochs, patience, batch size, and threads must be positive.")
+    if not math.isfinite(args.lr) or args.lr <= 0 or args.seed < 0:
+        parser.error("Learning rate must be finite and positive, and the seed must be nonnegative.")
+    try:
+        run_training(args)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"Training failed: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
