@@ -6,8 +6,9 @@ import math
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
-from data import CHANNELS, INPUT_COLUMNS, fit_preprocessing
+from data import CHANNELS, INPUT_COLUMNS, fit_curve_scaling, fit_preprocessing
 
 
 def project_single_valley(curves):
@@ -21,22 +22,33 @@ def project_single_valley(curves):
     return torch.where(on_left, left, right)
 
 
-class CurveModel(nn.Module):
-    def __init__(self, n_frequencies: int, ranks: tuple[int, int], *, s11_valley_windows=()):
+class CurveBackbone(nn.Module):
+    def __init__(self, n_frequencies):
         super().__init__()
-        self.s11_valley_windows = tuple(s11_valley_windows)
         n_inputs = len(INPUT_COLUMNS)
         self.backbone = nn.Sequential(
             nn.Linear(n_inputs, 64), nn.SiLU(),
             nn.Linear(64, 64), nn.SiLU(),
         )
-        self.s21_head = nn.Sequential(nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, ranks[0]))
-        self.s11_head = nn.Sequential(nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, ranks[1]))
-
         self.register_buffer("input_mean", torch.zeros(n_inputs))
         self.register_buffer("input_scale", torch.ones(n_inputs))
         self.register_buffer("curve_mean", torch.zeros(len(CHANNELS), n_frequencies))
         self.register_buffer("curve_scale", torch.ones(len(CHANNELS)))
+
+    def encode(self, geometries):
+        return self.backbone((geometries - self.input_mean) / self.input_scale)
+
+    def forward(self, geometries):
+        return self.decode(self.encode(geometries))
+
+
+class CurveModel(CurveBackbone):
+    def __init__(self, n_frequencies: int, ranks: tuple[int, int], *, s11_valley_windows=()):
+        super().__init__(n_frequencies)
+        self.s11_valley_windows = tuple(s11_valley_windows)
+        self.s21_head = nn.Sequential(nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, ranks[0]))
+        self.s11_head = nn.Sequential(nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, ranks[1]))
+
         self.register_buffer("s21_decoder", torch.zeros(ranks[0], n_frequencies))
         self.register_buffer("s11_decoder", torch.zeros(ranks[1], n_frequencies))
 
@@ -46,12 +58,6 @@ class CurveModel(nn.Module):
         for name, values in fit_preprocessing(inputs, curves, ranks).items():
             model.get_buffer(name).copy_(torch.as_tensor(values, dtype=torch.float32))
         return model
-
-    def encode(self, geometries):
-        return self.backbone((geometries - self.input_mean) / self.input_scale)
-
-    def forward(self, geometries):
-        return self.decode(self.encode(geometries))
 
     def decode(self, features):
         return self.decode_coefficients(self.s21_head(features), self.s11_head(features))
@@ -67,6 +73,30 @@ class CurveModel(nn.Module):
         for window in self.s11_valley_windows:
             s11[:, window] = project_single_valley(curves[:, 1, window])
         return torch.stack((curves[:, 0], s11), dim=1)
+
+
+class NeuralCurveModel(CurveBackbone):
+    """Predict dB offsets from the mean curve with two neural readouts."""
+
+    def __init__(self, frequencies, points):
+        super().__init__(len(frequencies))
+        self.points = points
+        self.register_buffer("frequencies", torch.as_tensor(frequencies, dtype=torch.float32))
+        self.s21_head = nn.Sequential(nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, points))
+        self.s11_head = nn.Sequential(nn.Linear(64, 32), nn.SiLU(), nn.Linear(32, points))
+
+    @classmethod
+    def from_training_data(cls, inputs, curves, frequencies, points):
+        model = cls(frequencies, points)
+        for name, values in fit_curve_scaling(inputs, curves).items():
+            model.get_buffer(name).copy_(torch.as_tensor(values, dtype=torch.float32))
+        return model
+
+    def decode(self, features):
+        offsets = torch.stack((self.s21_head(features), self.s11_head(features)), dim=1)
+        if self.points != len(self.frequencies):
+            offsets = F.interpolate(offsets, size=len(self.frequencies), mode="linear", align_corners=True)
+        return self.curve_mean + self.curve_scale[:, None] * offsets
 
 
 class WindowLandmarkHead(nn.Module):
@@ -174,7 +204,8 @@ class PCAAttentionModel(nn.Module):
 class ValleyLandmarkModel(nn.Module):
     """Replace eligible S11 windows with monotone profiles anchored to the PCA model."""
 
-    def __init__(self, baseline, frequencies, windows, *, head_type="mlp", freeze_baseline=True):
+    def __init__(self, baseline, frequencies, windows, *, head_type="mlp", freeze_baseline=True,
+                 learned_powers=False):
         super().__init__()
         self.baseline = baseline
         if freeze_baseline:
@@ -187,6 +218,11 @@ class ValleyLandmarkModel(nn.Module):
         self.register_buffer("center_scale", torch.ones(n_windows))
         self.register_buffer("depth_ref", torch.zeros(n_windows))
         self.register_buffer("knots", torch.tensor([0., .001, .008, .031, .125, .40, 1.]))
+        if learned_powers:
+            exponents = torch.tensor([.65, .8, 1., 1.25, 1.65, 2.4])
+            self.log_powers = nn.Parameter(exponents.log().repeat(n_windows, 2, 1))
+        else:
+            self.register_parameter("log_powers", None)
         if head_type == "mlp":
             self.landmarks = nn.Sequential(nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, n_windows * 14))
         elif head_type == "shared-linear":
@@ -229,11 +265,17 @@ class ValleyLandmarkModel(nn.Module):
             on_left = frequencies[None, :] <= center[:, None]
             extent = torch.where(on_left, center[:, None] - frequencies[0], frequencies[-1] - center[:, None])
             distance = ((frequencies[None, :] - center[:, None]) / extent).square()
-            # Positive, normalized ramp weights make power increase away from the center.
-            ramps = ((distance[..., None] - self.knots[:-1]) / self.knots.diff()).clamp(0, 1)
             side_weights = params[:, 2:].reshape(-1, 2, 6).softmax(dim=-1)
             weights = torch.where(on_left[..., None], side_weights[:, 0, None], side_weights[:, 1, None])
-            growth = (ramps * weights).sum(dim=-1)
+            if self.log_powers is None:
+                basis = ((distance[..., None] - self.knots[:-1]) / self.knots.diff()).clamp(0, 1)
+            else:
+                exponents = self.log_powers[index].exp()
+                powers = torch.where(on_left[..., None], exponents[0], exponents[1])
+                # Positive exponents and mixture weights preserve monotonicity.
+                basis = distance[..., None].clamp_min(1e-12).pow(powers)
+                basis = basis.masked_fill(distance[..., None] == 0, 0)
+            growth = (basis * weights).sum(dim=-1)
             edge_db = torch.where(on_left, left_db[:, None], right_db[:, None])
             bottom_power = torch.exp((math.log(10) / 10) * bottom_db[:, None])
             edge_power = torch.exp((math.log(10) / 10) * edge_db)
@@ -262,10 +304,20 @@ def resolve_device(requested):
 def load_curve_model(path, device):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     version = checkpoint.get("format_version")
-    if version not in (1, 2, 3, 4, 5):
+    if version not in (1, 2, 3, 4, 5, 6):
         raise ValueError("Unsupported checkpoint format.")
     frequencies = checkpoint["frequencies_ghz"].numpy()
     windows = tuple(slice(start, stop) for start, stop in checkpoint.get("s11_valley_windows", ())) if version >= 2 else ()
+    if version == 6:
+        model = NeuralCurveModel(frequencies, checkpoint["neural_points"])
+        curve_mode = checkpoint["curve_model"]
+        if curve_mode != "neural-direct":
+            landmark_windows = tuple(slice(start, stop) for start, stop in checkpoint["landmark_windows"])
+            model = ValleyLandmarkModel(model, frequencies, landmark_windows, head_type="depth-attention",
+                                       learned_powers=curve_mode == "neural-power")
+        model.load_state_dict(checkpoint["model_state"])
+        return model.to(device).eval(), frequencies
+
     model = CurveModel(len(frequencies), tuple(checkpoint["ranks"]), s11_valley_windows=windows)
     if version == 5:
         landmark_windows = tuple(slice(start, stop) for start, stop in checkpoint["landmark_windows"])

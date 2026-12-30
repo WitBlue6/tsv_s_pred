@@ -158,24 +158,27 @@ def split_dataset(dataset, validation_size, test_size, seed):
     return {name: np.array(indices, dtype=np.int64) for name, indices in splits.items()}
 
 
+def fit_curve_scaling(inputs, curves):
+    input_scale = inputs.std(axis=0)
+    input_scale[input_scale < 1e-12] = 1.0
+    mean = curves.mean(axis=0)
+    curve_scale = np.sqrt(np.mean((curves - mean) ** 2, axis=(0, 2)))
+    return {
+        "input_mean": inputs.mean(axis=0),
+        "input_scale": input_scale,
+        "curve_mean": mean,
+        "curve_scale": np.maximum(curve_scale, 1e-6),
+    }
+
+
 def fit_preprocessing(inputs, curves, ranks):
     n_cases, _, n_frequencies = curves.shape
     max_rank = min(n_cases - 1, n_frequencies)
     if any(rank < 1 or rank > max_rank for rank in ranks):
         raise ValueError(f"Each PCA rank must be between 1 and {max_rank} for this training set.")
 
-    input_scale = inputs.std(axis=0)
-    input_scale[input_scale < 1e-12] = 1.0
-    mean = curves.mean(axis=0)
-    centered = curves - mean
-    curve_scale = np.sqrt(np.mean(centered ** 2, axis=(0, 2)))
-
-    buffers = {
-        "input_mean": inputs.mean(axis=0),
-        "input_scale": input_scale,
-        "curve_mean": mean,
-        "curve_scale": np.maximum(curve_scale, 1e-6),
-    }
+    buffers = fit_curve_scaling(inputs, curves)
+    centered = curves - buffers["curve_mean"]
     for index, (channel, rank) in enumerate(zip(CHANNELS, ranks)):
         _, singular_values, basis = np.linalg.svd(centered[:, index], full_matrices=False)
         coefficient_scale = singular_values[:rank] / np.sqrt(n_cases)

@@ -12,7 +12,8 @@ from torch.nn import functional as F
 
 from data import load_dataset, split_dataset, write_predictions
 from metrics import VALLEY_TOLERANCES, curve_metrics, frequency_weights, valley_slices
-from model import CurveModel, PCAAttentionModel, ValleyLandmarkModel, load_curve_model, predict_curves, resolve_device
+from model import CurveModel, NeuralCurveModel, PCAAttentionModel, ValleyLandmarkModel
+from model import load_curve_model, predict_curves, resolve_device
 from train import single_valley_windows, weighted_loss, write_split
 
 
@@ -83,7 +84,7 @@ def auxiliary_valley_loss(kind, predicted, depth_error, acceptable_frequencies, 
     return 0.04 * (1 - depth_pass * torch.stack(frequency_mass, dim=1)).mean()
 
 
-def pca_valley_predictions(s11, frequencies, windows):
+def sampled_valley_predictions(s11, frequencies, windows):
     centers, depths = [], []
     for window in windows:
         band = s11[:, window]
@@ -113,12 +114,21 @@ def run_training(args):
     device = resolve_device(args.device)
     dataset = load_dataset(args.data_dir)
     frequencies = dataset.frequencies
+    neural = args.curve_model != "pca"
+    direct_neural = args.curve_model == "neural-direct"
     if args.from_scratch:
         splits = (read_splits(args.split_file, dataset) if args.split_file is not None
                   else split_dataset(dataset, args.val_size, args.test_size, args.seed))
         train_rows = splits["train"]
-        baseline = CurveModel.from_training_data(dataset.inputs[train_rows], dataset.curves[train_rows],
-                                                 (args.s21_components, args.s11_components))
+        train_inputs, train_curves = dataset.inputs[train_rows], dataset.curves[train_rows]
+        if neural:
+            points = args.neural_points or len(frequencies)
+            if points > len(frequencies):
+                raise ValueError("--neural-points cannot exceed the number of frequencies.")
+            baseline = NeuralCurveModel.from_training_data(train_inputs, train_curves, frequencies, points)
+        else:
+            baseline = CurveModel.from_training_data(train_inputs, train_curves,
+                                                     (args.s21_components, args.s11_components))
     else:
         splits = read_splits(args.base_run / "split.csv", dataset)
         train_rows = splits["train"]
@@ -136,17 +146,28 @@ def run_training(args):
     priority = np.flatnonzero(np.median(depths[train_rows].numpy(), axis=0) <= -20).tolist()
     priority = priority or list(range(len(windows)))
     direct_pca = args.landmark_head == "pca-attention"
-    if direct_pca:
+    if direct_neural:
+        model = baseline
+    elif direct_pca:
         model = PCAAttentionModel(baseline, frequencies, windows, freeze_baseline=not args.from_scratch)
         checkpoint_version = 5
     else:
         model = ValleyLandmarkModel(baseline, frequencies, windows, head_type=args.landmark_head,
-                                   freeze_baseline=not args.from_scratch)
+                                   freeze_baseline=not args.from_scratch,
+                                   learned_powers=args.curve_model == "neural-power")
         model.center_ref.copy_(centers[train_rows].mean(0))
         model.center_scale.copy_(centers[train_rows].std(0, correction=0 if len(train_rows) < 2 else 1).clamp_min(0.01))
         model.depth_ref.copy_(depths[train_rows].mean(0) - 3)
         checkpoint_version = 3 if args.landmark_head == "mlp" else 4
     model.to(device)
+    if neural:
+        architecture = {"format_version": 6, "curve_model": args.curve_model, "neural_points": baseline.points}
+    else:
+        architecture = {
+            "format_version": checkpoint_version,
+            "ranks": [baseline.s21_decoder.shape[0], baseline.s11_decoder.shape[0]],
+            "s11_valley_windows": [[w.start, w.stop] for w in baseline.s11_valley_windows],
+        }
 
     inputs = torch.as_tensor(dataset.inputs, dtype=torch.float32, device=device)
     target = torch.as_tensor(dataset.curves, dtype=torch.float32, device=device)
@@ -173,7 +194,7 @@ def run_training(args):
     args.out_dir.mkdir(parents=True, exist_ok=False)
     write_split(args.out_dir / "split.csv", dataset, splits)
     training_source = "joint training from scratch" if args.from_scratch else f"frozen baseline {args.base_run}"
-    print(f"Device {device} | {len(windows)} S11 windows | {args.landmark_head} head | "
+    print(f"Device {device} | {len(windows)} S11 windows | {args.curve_model} | {args.landmark_head} head | "
           f"{args.valley_loss} loss | {training_source}", flush=True)
     checkpoint = args.out_dir / "best.pt"
     best_score, best_epoch = math.inf, 0
@@ -187,13 +208,16 @@ def run_training(args):
             for batch in order.split(args.batch_size):
                 optimizer.zero_grad(set_to_none=True)
                 geometry = inputs[batch]
-                if direct_pca:
-                    predicted, pca_curves, coefficients = model.predict_with_baseline(geometry)
-                    valley_centers, valley_depths = pca_valley_predictions(predicted[:, 1], model.frequencies, windows)
+                if direct_neural:
+                    predicted = baseline_curves = model(geometry)
+                    valley_centers, valley_depths = sampled_valley_predictions(predicted[:, 1], model.frequencies, windows)
+                elif direct_pca:
+                    predicted, baseline_curves, coefficients = model.predict_with_baseline(geometry)
+                    valley_centers, valley_depths = sampled_valley_predictions(predicted[:, 1], model.frequencies, windows)
                 else:
                     features = baseline.encode(geometry)
-                    pca_curves = baseline.decode(features)
-                    predicted, valley_centers, valley_depths = model.refine_windows(geometry, features, pca_curves)
+                    baseline_curves = baseline.decode(features)
+                    predicted, valley_centers, valley_depths = model.refine_windows(geometry, features, baseline_curves)
                 base_loss = weighted_loss(predicted, target[batch], baseline.curve_scale, weights,
                                           s11_local_weight=0.02, s11_windows=windows)
                 frequency_error = (valley_centers - centers[batch]) / 0.1
@@ -208,7 +232,7 @@ def run_training(args):
                     shape_loss = wrong_slope_loss(predicted[:, 1], model.frequencies, windows, centers[batch])
                     loss = loss + args.s11_shape_weight * shape_loss
                 if args.pca_anchor_weight > 0:
-                    anchor_loss = weighted_loss(pca_curves[:, 1:], target[batch, 1:],
+                    anchor_loss = weighted_loss(baseline_curves[:, 1:], target[batch, 1:],
                                                 baseline.curve_scale[1:], weights[1:])
                     loss = loss + args.pca_anchor_weight * anchor_loss
                 if args.valley_loss != "base":
@@ -231,11 +255,9 @@ def run_training(args):
                 best_score, best_epoch = score, epoch
                 temporary = checkpoint.with_suffix(".tmp")
                 torch.save({
-                    "format_version": checkpoint_version,
+                    **architecture,
                     "landmark_head": args.landmark_head,
-                    "ranks": [baseline.s21_decoder.shape[0], baseline.s11_decoder.shape[0]],
                     "frequencies_ghz": torch.from_numpy(frequencies),
-                    "s11_valley_windows": [[w.start, w.stop] for w in baseline.s11_valley_windows],
                     "landmark_windows": [[w.start, w.stop] for w in windows],
                     "model_state": model.state_dict(),
                     "epoch": epoch,
@@ -285,17 +307,21 @@ def main():
     parser.add_argument("--s21-components", type=int, default=8)
     parser.add_argument("--s11-components", type=int, default=48)
     parser.add_argument("--s21-loss-weight", type=float, default=1, help="Relative weight of the S21 curve loss")
-    parser.add_argument("--pca-anchor-weight", type=float, default=0,
-                        help="Auxiliary S11 loss on the raw PCA curve during joint training")
+    parser.add_argument("--pca-anchor-weight", "--anchor-weight", type=float, default=0,
+                        help="Auxiliary S11 loss on the baseline curve during joint training")
+    parser.add_argument("--curve-model", choices=("pca", "neural-direct", "neural-refine", "neural-power"),
+                        default="pca")
+    parser.add_argument("--neural-points", type=int, default=0,
+                        help="Points predicted by each neural readout, or 0 for every frequency")
     parser.add_argument("--data-dir", type=Path, default=Path("datas"))
     parser.add_argument("--out-dir", type=Path, default=Path("runs/s11_landmarks"))
-    parser.add_argument("--landmark-head", default="mlp",
+    parser.add_argument("--landmark-head",
                         choices=("mlp", "shared-linear", "window-mlp", "attention", "depth-attention", "depth-mlp",
                                  "pca-attention"))
     parser.add_argument("--pca-coefficient-weight", type=float, default=0,
                         help="Supervise the fused S11 PCA coefficients in pca-attention")
     parser.add_argument("--s11-shape-weight", type=float, default=0,
-                        help="Penalize reversed slopes away from the S11 valley center in pca-attention")
+                        help="Penalize reversed slopes away from the S11 valley center in direct-output models")
     parser.add_argument("--valley-loss", choices=("base", "tail", "joint"), default="base")
     parser.add_argument("--epochs", type=int, default=400)
     parser.add_argument("--patience", type=int, default=80)
@@ -305,6 +331,16 @@ def main():
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N, or mps")
     parser.add_argument("--threads", type=int, default=2)
     args = parser.parse_args()
+    if args.curve_model != "pca":
+        if not args.from_scratch or args.landmark_head is not None:
+            parser.error("Neural curve models require --from-scratch and select their own head.")
+        args.landmark_head = "direct" if args.curve_model == "neural-direct" else "depth-attention"
+    else:
+        args.landmark_head = args.landmark_head or "mlp"
+        if args.neural_points:
+            parser.error("--neural-points requires a neural curve model.")
+    if args.neural_points < 0 or args.neural_points == 1:
+        parser.error("--neural-points must be 0 or at least 2.")
     if min(args.epochs, args.patience, args.batch_size, args.threads) < 1:
         parser.error("Epochs, patience, batch size, and threads must be positive.")
     if not math.isfinite(args.lr) or args.lr <= 0 or args.seed < 0:
@@ -315,8 +351,10 @@ def main():
         parser.error("--s11-shape-weight must be finite and nonnegative.")
     if not math.isfinite(args.pca_coefficient_weight) or args.pca_coefficient_weight < 0:
         parser.error("--pca-coefficient-weight must be finite and nonnegative.")
-    if (args.s11_shape_weight > 0 or args.pca_coefficient_weight > 0) and args.landmark_head != "pca-attention":
-        parser.error("Shape and coefficient weights require --landmark-head pca-attention.")
+    if args.pca_coefficient_weight > 0 and args.landmark_head != "pca-attention":
+        parser.error("--pca-coefficient-weight requires --landmark-head pca-attention.")
+    if args.s11_shape_weight > 0 and args.landmark_head not in {"pca-attention", "direct"}:
+        parser.error("--s11-shape-weight requires a direct-output model.")
     if not math.isfinite(args.s21_loss_weight) or args.s21_loss_weight <= 0:
         parser.error("--s21-loss-weight must be finite and positive.")
     if not args.from_scratch and (args.pca_anchor_weight > 0 or args.s21_loss_weight != 1 or args.split_file is not None):

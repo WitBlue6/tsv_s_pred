@@ -165,3 +165,19 @@ uv run --locked python train_valleys.py --from-scratch --data-dir datas \
 ```
 
 该分支直接输出整条 S11 曲线。训练时用窗口内的 softmin 估计谷底位置，取采样点最小值计算谷深误差。`--s11-shape-weight` 可惩罚仿真谷底两侧方向反转的预测斜率，`--pca-coefficient-weight` 可对最终系数加入 PCA 投影系数监督。默认权重均为 0。用 `evaluate.py --run-dir runs/pca_attention --data-dir datas --list-cases` 查看谷深误差和额外谷计数。
+
+## 一阶段神经网络全频头
+
+`test` 分支可用 `--curve-model neural-refine` 在一次训练中更新共享 MLP、两个神经全频头和 S11 谷底头。全频头各用 `64 → 32 → F` 的 MLP，输出相对于训练集平均曲线的 dB 偏差。S21 直接输出，S11 由分窗口 MLP、谷深注意力和单谷解码重建。输入与输出的缩放参数均从训练集统计。
+
+```bash
+uv run --locked python train_valleys.py --from-scratch --data-dir datas \
+  --curve-model neural-refine \
+  --epochs 400 --seed 42 --device auto --out-dir runs/neural_refine
+uv run --locked python evaluate.py --run-dir runs/neural_refine --data-dir datas --list-cases
+uv run --locked python evaluate.py --run-dir runs/neural_refine --data-dir datas --index 12
+```
+
+可用 `--anchor-weight 0.1` 对未重建的 S11 基线曲线添加辅助监督。用 `--split-file` 复用之前的划分。现有评估和预测入口可以直接读取新权重。
+
+对照项 `neural-direct` 直接输出两条曲线，支持用 `--s11-shape-weight` 惩罚谷底两侧的反向斜率。`neural-power` 用可学习正幂函数重建单谷。`--neural-points` 可让全频头先输出少量频点，再把偏差线性插值到原频率网格。默认在所有频点直接输出。
