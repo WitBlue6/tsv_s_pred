@@ -1,4 +1,4 @@
-"""Train a single-valley S11 landmark decoder on a frozen PCA checkpoint."""
+"""Train an S11 landmark decoder jointly or on a frozen PCA checkpoint."""
 
 import argparse
 import csv
@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from data import load_dataset, write_predictions
+from data import load_dataset, split_dataset, write_predictions
 from metrics import VALLEY_TOLERANCES, curve_metrics, frequency_weights, valley_slices
 from model import CurveModel, ValleyLandmarkModel, load_curve_model, predict_curves, resolve_device
 from train import single_valley_windows, weighted_loss, write_split
@@ -88,11 +88,19 @@ def run_training(args):
     torch.set_num_threads(args.threads)
     device = resolve_device(args.device)
     dataset = load_dataset(args.data_dir)
-    splits = read_splits(args.base_run / "split.csv", dataset)
-    train_rows = splits["train"]
-    baseline, frequencies = load_curve_model(args.base_run / "best.pt", torch.device("cpu"))
-    if not isinstance(baseline, CurveModel) or not np.array_equal(dataset.frequencies, frequencies):
-        raise ValueError("A PCA checkpoint and its original frequency grid are required.")
+    frequencies = dataset.frequencies
+    if args.from_scratch:
+        splits = (read_splits(args.split_file, dataset) if args.split_file is not None
+                  else split_dataset(dataset, args.val_size, args.test_size, args.seed))
+        train_rows = splits["train"]
+        baseline = CurveModel.from_training_data(dataset.inputs[train_rows], dataset.curves[train_rows],
+                                                 (args.s21_components, args.s11_components))
+    else:
+        splits = read_splits(args.base_run / "split.csv", dataset)
+        train_rows = splits["train"]
+        baseline, base_frequencies = load_curve_model(args.base_run / "best.pt", torch.device("cpu"))
+        if not isinstance(baseline, CurveModel) or not np.array_equal(frequencies, base_frequencies):
+            raise ValueError("A PCA checkpoint and its original frequency grid are required.")
     windows = tuple(window for _, _, window in valley_slices(frequencies, "S11"))
     windows = single_valley_windows(dataset.curves[train_rows, 1], windows)
     if not windows:
@@ -103,7 +111,8 @@ def run_training(args):
     depths = torch.as_tensor(depths, dtype=torch.float32)
     priority = np.flatnonzero(np.median(depths[train_rows].numpy(), axis=0) <= -20).tolist()
     priority = priority or list(range(len(windows)))
-    model = ValleyLandmarkModel(baseline, frequencies, windows, head_type=args.landmark_head)
+    model = ValleyLandmarkModel(baseline, frequencies, windows, head_type=args.landmark_head,
+                               freeze_baseline=not args.from_scratch)
     model.center_ref.copy_(centers[train_rows].mean(0))
     model.center_scale.copy_(centers[train_rows].std(0, correction=0 if len(train_rows) < 2 else 1).clamp_min(0.01))
     model.depth_ref.copy_(depths[train_rows].mean(0) - 3)
@@ -122,13 +131,16 @@ def run_training(args):
     training = torch.as_tensor(train_rows, device=device)
     validation = torch.as_tensor(splits["validation"], device=device)
     weights = torch.from_numpy(frequency_weights(frequencies)).to(device)
-    optimizer = torch.optim.AdamW(model.landmarks.parameters(), lr=args.lr, weight_decay=1e-4)
+    weights[0].mul_(args.s21_loss_weight)
+    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=args.lr * 0.015)
 
     args.out_dir.mkdir(parents=True, exist_ok=False)
     write_split(args.out_dir / "split.csv", dataset, splits)
+    training_source = "joint training from scratch" if args.from_scratch else f"frozen baseline {args.base_run}"
     print(f"Device {device} | {len(windows)} S11 windows | {args.landmark_head} head | "
-          f"{args.valley_loss} loss | baseline {args.base_run}", flush=True)
+          f"{args.valley_loss} loss | {training_source}", flush=True)
     checkpoint = args.out_dir / "best.pt"
     best_score, best_epoch = math.inf, 0
     with (args.out_dir / "history.csv").open("x", newline="", encoding="utf-8") as stream:
@@ -140,7 +152,10 @@ def run_training(args):
             order = training[torch.randperm(len(training), device=device)]
             for batch in order.split(args.batch_size):
                 optimizer.zero_grad(set_to_none=True)
-                predicted, valley_centers, valley_depths = model.predict_with_landmarks(inputs[batch])
+                geometry = inputs[batch]
+                features = baseline.encode(geometry)
+                pca_curves = baseline.decode(features)
+                predicted, valley_centers, valley_depths = model.refine_windows(geometry, features, pca_curves)
                 base_loss = weighted_loss(predicted, target[batch], baseline.curve_scale, weights,
                                           s11_local_weight=0.02, s11_windows=windows)
                 frequency_error = (valley_centers - centers[batch]) / 0.1
@@ -148,6 +163,10 @@ def run_training(args):
                 loss = (base_loss
                         + 0.025 * F.smooth_l1_loss(frequency_error, torch.zeros_like(frequency_error), beta=0.5)
                         + 0.02 * F.smooth_l1_loss(depth_error, torch.zeros_like(depth_error), beta=0.5))
+                if args.pca_anchor_weight > 0:
+                    anchor_loss = weighted_loss(pca_curves[:, 1:], target[batch, 1:],
+                                                baseline.curve_scale[1:], weights[1:])
+                    loss = loss + args.pca_anchor_weight * anchor_loss
                 if args.valley_loss != "base":
                     accepted = acceptable_frequencies[batch] if acceptable_frequencies is not None else None
                     loss = loss + auxiliary_valley_loss(args.valley_loss, predicted, depth_error, accepted, windows)
@@ -213,11 +232,21 @@ def run_training(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-run", required=True, type=Path, help="PCA training directory with best.pt and split.csv")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--base-run", type=Path, help="PCA training directory with best.pt and split.csv")
+    source.add_argument("--from-scratch", action="store_true", help="Train the PCA and valley heads jointly")
+    parser.add_argument("--split-file", type=Path, help="Reuse a split.csv for joint training")
+    parser.add_argument("--val-size", type=int, default=50)
+    parser.add_argument("--test-size", type=int, default=50)
+    parser.add_argument("--s21-components", type=int, default=8)
+    parser.add_argument("--s11-components", type=int, default=48)
+    parser.add_argument("--s21-loss-weight", type=float, default=1, help="Relative weight of the S21 curve loss")
+    parser.add_argument("--pca-anchor-weight", type=float, default=0,
+                        help="Auxiliary S11 loss on the raw PCA curve during joint training")
     parser.add_argument("--data-dir", type=Path, default=Path("datas"))
     parser.add_argument("--out-dir", type=Path, default=Path("runs/s11_landmarks"))
     parser.add_argument("--landmark-head", default="mlp",
-                        choices=("mlp", "window-mlp", "attention", "depth-attention", "depth-mlp"))
+                        choices=("mlp", "shared-linear", "window-mlp", "attention", "depth-attention", "depth-mlp"))
     parser.add_argument("--valley-loss", choices=("base", "tail", "joint"), default="base")
     parser.add_argument("--epochs", type=int, default=400)
     parser.add_argument("--patience", type=int, default=80)
@@ -231,6 +260,12 @@ def main():
         parser.error("Epochs, patience, batch size, and threads must be positive.")
     if not math.isfinite(args.lr) or args.lr <= 0 or args.seed < 0:
         parser.error("Learning rate must be finite and positive, and the seed must be nonnegative.")
+    if not math.isfinite(args.pca_anchor_weight) or args.pca_anchor_weight < 0:
+        parser.error("--pca-anchor-weight must be finite and nonnegative.")
+    if not math.isfinite(args.s21_loss_weight) or args.s21_loss_weight <= 0:
+        parser.error("--s21-loss-weight must be finite and positive.")
+    if not args.from_scratch and (args.pca_anchor_weight > 0 or args.s21_loss_weight != 1 or args.split_file is not None):
+        parser.error("Nondefault curve weights and --split-file require --from-scratch.")
     try:
         run_training(args)
     except (OSError, ValueError) as error:
