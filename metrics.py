@@ -19,24 +19,29 @@ def frequency_weights(frequencies):
     return weights / weights.mean(axis=1, keepdims=True)
 
 
+def valley_slices(frequencies, channel):
+    for low, high in VALLEY_WINDOWS[channel]:
+        if low < frequencies[0] or high > frequencies[-1]:
+            continue
+        start = int(np.searchsorted(frequencies, low, side="left"))
+        stop = int(np.searchsorted(frequencies, high, side="right"))
+        if stop - start >= 3:
+            yield low, high, slice(start, stop)
+
+
 def curve_metrics(frequencies, predicted, measured):
     metrics = {}
     for index, channel in enumerate(CHANNELS):
         estimate, truth = predicted[:, index], measured[:, index]
         error = estimate - truth
         valleys = {}
-        for low, high in VALLEY_WINDOWS[channel]:
-            if low < frequencies[0] or high > frequencies[-1]:
-                continue
-            mask = (frequencies >= low) & (frequencies <= high)
-            if mask.sum() < 3:
-                continue
-            band = frequencies[mask]
-            estimated_band, true_band = estimate[:, mask], truth[:, mask]
+        for low, high, window in valley_slices(frequencies, channel):
+            band = frequencies[window]
+            estimated_band, true_band = estimate[:, window], truth[:, window]
             frequency_error = np.abs(band[estimated_band.argmin(axis=1)] - band[true_band.argmin(axis=1)])
             depth_error = np.abs(estimated_band.min(axis=1) - true_band.min(axis=1))
             valleys[f"{low:g}-{high:g}_GHz"] = {
-                "mae_db": float(np.abs(error[:, mask]).mean()),
+                "mae_db": float(np.abs(error[:, window]).mean()),
                 "frequency_mae_ghz": float(frequency_error.mean()),
                 "frequency_p95_ghz": float(np.quantile(frequency_error, 0.95)),
                 "depth_mae_db": float(depth_error.mean()),

@@ -75,6 +75,13 @@ CUDA_VISIBLE_DEVICES=0 uv run --locked python train.py \
 - **PCA** 可用 `--s21-components` 和 `--s11-components` 调整。每个分量数上限取训练样本数减一与频点数中的较小值。
 - **训练** 损失在解码后的 dB 曲线上计算，两条曲线的误差分别归一化，陷波频带的频点权重为普通频点的两倍。用验证集损失选择权重和早停，再报告独立测试误差。
 
+可用 `--s11-depth-weight` 加入 S11 谷深损失，默认权重为 `0`。启用后，每个完整的 S11 陷波窗口分别取预测和仿真曲线的最小 dB 值，对归一化后的差计算 Smooth L1，再按指定权重加到全频损失中。训练和验证使用同一损失。比较两个训练结果时，可以同时看谷深 MAE、P95 和谷底频率误差。
+
+```bash
+uv run --locked python train.py --data-dir datas --device cpu \
+  --s11-depth-weight 0.02 --out-dir runs/s11_depth
+```
+
 | 产物 | 用途 |
 | --- | --- |
 | `best.pt` | 验证集损失最低的权重，包含输入标准化、PCA 解码矩阵和频率网格 |
