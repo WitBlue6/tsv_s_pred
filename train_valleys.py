@@ -12,7 +12,7 @@ from torch.nn import functional as F
 
 from data import load_dataset, split_dataset, write_predictions
 from metrics import VALLEY_TOLERANCES, curve_metrics, frequency_weights, valley_slices
-from model import CurveModel, ValleyLandmarkModel, load_curve_model, predict_curves, resolve_device
+from model import CurveModel, PCAAttentionModel, ValleyLandmarkModel, load_curve_model, predict_curves, resolve_device
 from train import single_valley_windows, weighted_loss, write_split
 
 
@@ -83,6 +83,30 @@ def auxiliary_valley_loss(kind, predicted, depth_error, acceptable_frequencies, 
     return 0.04 * (1 - depth_pass * torch.stack(frequency_mass, dim=1)).mean()
 
 
+def pca_valley_predictions(s11, frequencies, windows):
+    centers, depths = [], []
+    for window in windows:
+        band = s11[:, window]
+        probability = (-band).softmax(dim=1)  # 1 dB soft-min temperature
+        centers.append((probability * frequencies[window]).sum(dim=1))
+        depths.append(band.amin(dim=1))
+    return torch.stack(centers, dim=1), torch.stack(depths, dim=1)
+
+
+def wrong_slope_loss(s11, frequencies, windows, target_centers):
+    violations = []
+    for index, window in enumerate(windows):
+        band = frequencies[window]
+        midpoints = (band[:-1] + band[1:]) * 0.5
+        offset = midpoints - target_centers[:, index, None]
+        outside_center = offset.abs() > VALLEY_TOLERANCES[0]
+        slopes = s11[:, window].diff(dim=1)
+        wrong_direction = (-offset.sign() * slopes).relu()
+        error = wrong_direction * outside_center / 0.5
+        violations.append(F.smooth_l1_loss(error, torch.zeros_like(error), beta=0.5))
+    return torch.stack(violations).mean()
+
+
 def run_training(args):
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
@@ -111,15 +135,25 @@ def run_training(args):
     depths = torch.as_tensor(depths, dtype=torch.float32)
     priority = np.flatnonzero(np.median(depths[train_rows].numpy(), axis=0) <= -20).tolist()
     priority = priority or list(range(len(windows)))
-    model = ValleyLandmarkModel(baseline, frequencies, windows, head_type=args.landmark_head,
-                               freeze_baseline=not args.from_scratch)
-    model.center_ref.copy_(centers[train_rows].mean(0))
-    model.center_scale.copy_(centers[train_rows].std(0, correction=0 if len(train_rows) < 2 else 1).clamp_min(0.01))
-    model.depth_ref.copy_(depths[train_rows].mean(0) - 3)
+    direct_pca = args.landmark_head == "pca-attention"
+    if direct_pca:
+        model = PCAAttentionModel(baseline, frequencies, windows, freeze_baseline=not args.from_scratch)
+        checkpoint_version = 5
+    else:
+        model = ValleyLandmarkModel(baseline, frequencies, windows, head_type=args.landmark_head,
+                                   freeze_baseline=not args.from_scratch)
+        model.center_ref.copy_(centers[train_rows].mean(0))
+        model.center_scale.copy_(centers[train_rows].std(0, correction=0 if len(train_rows) < 2 else 1).clamp_min(0.01))
+        model.depth_ref.copy_(depths[train_rows].mean(0) - 3)
+        checkpoint_version = 3 if args.landmark_head == "mlp" else 4
     model.to(device)
 
     inputs = torch.as_tensor(dataset.inputs, dtype=torch.float32, device=device)
     target = torch.as_tensor(dataset.curves, dtype=torch.float32, device=device)
+    if args.pca_coefficient_weight > 0:
+        decoder = baseline.s11_decoder
+        component_scale_squared = decoder.square().sum(dim=1).clamp_min(1e-12)
+        coefficient_targets = ((target[:, 1] - baseline.curve_mean[1]) @ decoder.T) / component_scale_squared
     centers, depths = centers.to(device), depths.to(device)
     minimum_indices = torch.as_tensor(minimum_indices, device=device)
     if args.valley_loss == "joint":
@@ -153,9 +187,13 @@ def run_training(args):
             for batch in order.split(args.batch_size):
                 optimizer.zero_grad(set_to_none=True)
                 geometry = inputs[batch]
-                features = baseline.encode(geometry)
-                pca_curves = baseline.decode(features)
-                predicted, valley_centers, valley_depths = model.refine_windows(geometry, features, pca_curves)
+                if direct_pca:
+                    predicted, pca_curves, coefficients = model.predict_with_baseline(geometry)
+                    valley_centers, valley_depths = pca_valley_predictions(predicted[:, 1], model.frequencies, windows)
+                else:
+                    features = baseline.encode(geometry)
+                    pca_curves = baseline.decode(features)
+                    predicted, valley_centers, valley_depths = model.refine_windows(geometry, features, pca_curves)
                 base_loss = weighted_loss(predicted, target[batch], baseline.curve_scale, weights,
                                           s11_local_weight=0.02, s11_windows=windows)
                 frequency_error = (valley_centers - centers[batch]) / 0.1
@@ -163,6 +201,12 @@ def run_training(args):
                 loss = (base_loss
                         + 0.025 * F.smooth_l1_loss(frequency_error, torch.zeros_like(frequency_error), beta=0.5)
                         + 0.02 * F.smooth_l1_loss(depth_error, torch.zeros_like(depth_error), beta=0.5))
+                if args.pca_coefficient_weight > 0:
+                    coefficient_loss = F.smooth_l1_loss(coefficients, coefficient_targets[batch], beta=0.5)
+                    loss = loss + args.pca_coefficient_weight * coefficient_loss
+                if args.s11_shape_weight > 0:
+                    shape_loss = wrong_slope_loss(predicted[:, 1], model.frequencies, windows, centers[batch])
+                    loss = loss + args.s11_shape_weight * shape_loss
                 if args.pca_anchor_weight > 0:
                     anchor_loss = weighted_loss(pca_curves[:, 1:], target[batch, 1:],
                                                 baseline.curve_scale[1:], weights[1:])
@@ -187,7 +231,7 @@ def run_training(args):
                 best_score, best_epoch = score, epoch
                 temporary = checkpoint.with_suffix(".tmp")
                 torch.save({
-                    "format_version": 3 if args.landmark_head == "mlp" else 4,
+                    "format_version": checkpoint_version,
                     "landmark_head": args.landmark_head,
                     "ranks": [baseline.s21_decoder.shape[0], baseline.s11_decoder.shape[0]],
                     "frequencies_ghz": torch.from_numpy(frequencies),
@@ -246,7 +290,12 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path("datas"))
     parser.add_argument("--out-dir", type=Path, default=Path("runs/s11_landmarks"))
     parser.add_argument("--landmark-head", default="mlp",
-                        choices=("mlp", "shared-linear", "window-mlp", "attention", "depth-attention", "depth-mlp"))
+                        choices=("mlp", "shared-linear", "window-mlp", "attention", "depth-attention", "depth-mlp",
+                                 "pca-attention"))
+    parser.add_argument("--pca-coefficient-weight", type=float, default=0,
+                        help="Supervise the fused S11 PCA coefficients in pca-attention")
+    parser.add_argument("--s11-shape-weight", type=float, default=0,
+                        help="Penalize reversed slopes away from the S11 valley center in pca-attention")
     parser.add_argument("--valley-loss", choices=("base", "tail", "joint"), default="base")
     parser.add_argument("--epochs", type=int, default=400)
     parser.add_argument("--patience", type=int, default=80)
@@ -262,6 +311,12 @@ def main():
         parser.error("Learning rate must be finite and positive, and the seed must be nonnegative.")
     if not math.isfinite(args.pca_anchor_weight) or args.pca_anchor_weight < 0:
         parser.error("--pca-anchor-weight must be finite and nonnegative.")
+    if not math.isfinite(args.s11_shape_weight) or args.s11_shape_weight < 0:
+        parser.error("--s11-shape-weight must be finite and nonnegative.")
+    if not math.isfinite(args.pca_coefficient_weight) or args.pca_coefficient_weight < 0:
+        parser.error("--pca-coefficient-weight must be finite and nonnegative.")
+    if (args.s11_shape_weight > 0 or args.pca_coefficient_weight > 0) and args.landmark_head != "pca-attention":
+        parser.error("Shape and coefficient weights require --landmark-head pca-attention.")
     if not math.isfinite(args.s21_loss_weight) or args.s21_loss_weight <= 0:
         parser.error("--s21-loss-weight must be finite and positive.")
     if not args.from_scratch and (args.pca_anchor_weight > 0 or args.s21_loss_weight != 1 or args.split_file is not None):

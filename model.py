@@ -54,8 +54,11 @@ class CurveModel(nn.Module):
         return self.decode(self.encode(geometries))
 
     def decode(self, features):
-        s21 = self.s21_head(features) @ self.s21_decoder
-        s11 = self.s11_head(features) @ self.s11_decoder
+        return self.decode_coefficients(self.s21_head(features), self.s11_head(features))
+
+    def decode_coefficients(self, s21_coefficients, s11_coefficients):
+        s21 = s21_coefficients @ self.s21_decoder
+        s11 = s11_coefficients @ self.s11_decoder
         curves = torch.stack((s21, s11), dim=1) + self.curve_mean
         if not self.s11_valley_windows:
             return curves
@@ -134,6 +137,38 @@ class DepthResidualLandmarkHead(nn.Module):
             correction = self.depth_mlp(torch.cat((geometry, features), dim=-1)).unsqueeze(-1)
         depth = parameters[..., 1:2] + correction
         return torch.cat((parameters[..., :1], depth, parameters[..., 2:]), dim=-1)
+
+
+class PCAAttentionModel(nn.Module):
+    """Fuse S11 baseline coefficients and attention features before a fixed PCA decode."""
+
+    def __init__(self, baseline, frequencies, windows, *, freeze_baseline=True):
+        super().__init__()
+        self.baseline = baseline
+        if freeze_baseline:
+            self.baseline.requires_grad_(False).eval()
+        self.register_buffer("frequencies", torch.as_tensor(frequencies, dtype=torch.float32))
+        rank = baseline.s11_decoder.shape[0]
+        token_output = 8
+        self.attention = AttentionLandmarkHead(len(windows), output_size=token_output)
+        self.fusion = nn.Sequential(
+            nn.Linear(rank + len(windows) * token_output, 128), nn.SiLU(), nn.Linear(128, rank)
+        )
+
+    def predict_with_baseline(self, inputs):
+        geometry = (inputs - self.baseline.input_mean) / self.baseline.input_scale
+        features = self.baseline.backbone(geometry)
+        s21_coefficients = self.baseline.s21_head(features)
+        s11_coefficients = self.baseline.s11_head(features)
+        base = self.baseline.decode_coefficients(s21_coefficients, s11_coefficients)
+        attention_features = self.attention(geometry, features).flatten(1)
+        fused_coefficients = self.fusion(torch.cat((s11_coefficients, attention_features), dim=1))
+        s11 = fused_coefficients @ self.baseline.s11_decoder + self.baseline.curve_mean[1]
+        return torch.stack((base[:, 0], s11), dim=1), base, fused_coefficients
+
+    def forward(self, inputs):
+        curves, _, _ = self.predict_with_baseline(inputs)
+        return curves
 
 
 class ValleyLandmarkModel(nn.Module):
@@ -227,12 +262,15 @@ def resolve_device(requested):
 def load_curve_model(path, device):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     version = checkpoint.get("format_version")
-    if version not in (1, 2, 3, 4):
+    if version not in (1, 2, 3, 4, 5):
         raise ValueError("Unsupported checkpoint format.")
     frequencies = checkpoint["frequencies_ghz"].numpy()
     windows = tuple(slice(start, stop) for start, stop in checkpoint.get("s11_valley_windows", ())) if version >= 2 else ()
     model = CurveModel(len(frequencies), tuple(checkpoint["ranks"]), s11_valley_windows=windows)
-    if version in (3, 4):
+    if version == 5:
+        landmark_windows = tuple(slice(start, stop) for start, stop in checkpoint["landmark_windows"])
+        model = PCAAttentionModel(model, frequencies, landmark_windows)
+    elif version in (3, 4):
         landmark_windows = tuple(slice(start, stop) for start, stop in checkpoint["landmark_windows"])
         head_type = checkpoint["landmark_head"] if version == 4 else "mlp"
         model = ValleyLandmarkModel(model, frequencies, landmark_windows, head_type=head_type)

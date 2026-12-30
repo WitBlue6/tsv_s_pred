@@ -152,3 +152,16 @@ uv run --locked python train_valleys.py --base-run runs/baseline \
 | `window-mlp` | 每个窗口一个独立 MLP |
 | `attention` | Transformer 输出全部窗口参数 |
 | `depth-mlp` | 用参数量接近的 MLP 替代谷深修正 Transformer |
+
+## 直接回归 S11 PCA 系数
+
+实验选项 `--landmark-head pca-attention` 把 S11 基线系数与窗口查询的注意力特征合并。每个窗口输出 8 维注意力特征，展平后与 `R` 维基线系数拼接，经 `(R + 8K) → 128 → R` 的 MLP 预测最终系数。固定 PCA 基将该系数恢复成整条 S11 曲线。S21 仍使用自己的 PCA 头。
+
+```bash
+uv run --locked python train_valleys.py --from-scratch --data-dir datas \
+  --landmark-head pca-attention --s11-components 96 \
+  --pca-anchor-weight 0.1 --s11-shape-weight 0.1 \
+  --epochs 400 --seed 42 --out-dir runs/pca_attention
+```
+
+该分支直接输出整条 S11 曲线。训练时用窗口内的 softmin 估计谷底位置，取采样点最小值计算谷深误差。`--s11-shape-weight` 可惩罚仿真谷底两侧方向反转的预测斜率，`--pca-coefficient-weight` 可对最终系数加入 PCA 投影系数监督。默认权重均为 0。用 `evaluate.py --run-dir runs/pca_attention --data-dir datas --list-cases` 查看谷深误差和额外谷计数。
