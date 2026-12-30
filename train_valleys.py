@@ -11,7 +11,7 @@ import torch
 from torch.nn import functional as F
 
 from data import load_dataset, write_predictions
-from metrics import curve_metrics, frequency_weights, valley_slices
+from metrics import VALLEY_TOLERANCES, curve_metrics, frequency_weights, valley_slices
 from model import CurveModel, ValleyLandmarkModel, load_curve_model, predict_curves, resolve_device
 from train import single_valley_windows, weighted_loss, write_split
 
@@ -68,6 +68,21 @@ def validation_score(predicted, target, frequencies, indices, depths, windows, p
     return (torch.stack(terms).mean() + 0.25 * full_mae / 0.15).item()
 
 
+def auxiliary_valley_loss(kind, predicted, depth_error, acceptable_frequencies, windows):
+    if kind == "tail":
+        per_case = F.smooth_l1_loss(depth_error, torch.zeros_like(depth_error), beta=0.5, reduction="none")
+        tail_count = max(1, math.ceil(len(per_case) / 4))
+        return 0.02 * per_case.topk(tail_count, dim=0).values.mean()
+
+    frequency_mass = []
+    for index, window in enumerate(windows):
+        logits = -predicted[:, 1, window] / 1.2
+        accepted = logits.masked_fill(~acceptable_frequencies[:, index, window], -torch.inf)
+        frequency_mass.append((accepted.logsumexp(dim=1) - logits.logsumexp(dim=1)).exp())
+    depth_pass = ((VALLEY_TOLERANCES[1] - (depth_error * 3).abs()) / 0.6).sigmoid()
+    return 0.04 * (1 - depth_pass * torch.stack(frequency_mass, dim=1)).mean()
+
+
 def run_training(args):
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
@@ -88,7 +103,7 @@ def run_training(args):
     depths = torch.as_tensor(depths, dtype=torch.float32)
     priority = np.flatnonzero(np.median(depths[train_rows].numpy(), axis=0) <= -20).tolist()
     priority = priority or list(range(len(windows)))
-    model = ValleyLandmarkModel(baseline, frequencies, windows)
+    model = ValleyLandmarkModel(baseline, frequencies, windows, head_type=args.landmark_head)
     model.center_ref.copy_(centers[train_rows].mean(0))
     model.center_scale.copy_(centers[train_rows].std(0, correction=0 if len(train_rows) < 2 else 1).clamp_min(0.01))
     model.depth_ref.copy_(depths[train_rows].mean(0) - 3)
@@ -98,6 +113,12 @@ def run_training(args):
     target = torch.as_tensor(dataset.curves, dtype=torch.float32, device=device)
     centers, depths = centers.to(device), depths.to(device)
     minimum_indices = torch.as_tensor(minimum_indices, device=device)
+    if args.valley_loss == "joint":
+        real_frequencies = model.frequencies[minimum_indices]
+        distance = (model.frequencies[None, None, :] - real_frequencies[:, :, None]).abs()
+        acceptable_frequencies = distance <= VALLEY_TOLERANCES[0] + 1e-5
+    else:
+        acceptable_frequencies = None
     training = torch.as_tensor(train_rows, device=device)
     validation = torch.as_tensor(splits["validation"], device=device)
     weights = torch.from_numpy(frequency_weights(frequencies)).to(device)
@@ -106,7 +127,8 @@ def run_training(args):
 
     args.out_dir.mkdir(parents=True, exist_ok=False)
     write_split(args.out_dir / "split.csv", dataset, splits)
-    print(f"Device {device} | {len(windows)} S11 landmark windows | baseline {args.base_run}", flush=True)
+    print(f"Device {device} | {len(windows)} S11 windows | {args.landmark_head} head | "
+          f"{args.valley_loss} loss | baseline {args.base_run}", flush=True)
     checkpoint = args.out_dir / "best.pt"
     best_score, best_epoch = math.inf, 0
     with (args.out_dir / "history.csv").open("x", newline="", encoding="utf-8") as stream:
@@ -126,6 +148,9 @@ def run_training(args):
                 loss = (base_loss
                         + 0.025 * F.smooth_l1_loss(frequency_error, torch.zeros_like(frequency_error), beta=0.5)
                         + 0.02 * F.smooth_l1_loss(depth_error, torch.zeros_like(depth_error), beta=0.5))
+                if args.valley_loss != "base":
+                    accepted = acceptable_frequencies[batch] if acceptable_frequencies is not None else None
+                    loss = loss + auxiliary_valley_loss(args.valley_loss, predicted, depth_error, accepted, windows)
                 loss.backward()
                 optimizer.step()
                 total_loss += loss.detach() * len(batch)
@@ -143,7 +168,8 @@ def run_training(args):
                 best_score, best_epoch = score, epoch
                 temporary = checkpoint.with_suffix(".tmp")
                 torch.save({
-                    "format_version": 3,
+                    "format_version": 3 if args.landmark_head == "mlp" else 4,
+                    "landmark_head": args.landmark_head,
                     "ranks": [baseline.s21_decoder.shape[0], baseline.s11_decoder.shape[0]],
                     "frequencies_ghz": torch.from_numpy(frequencies),
                     "s11_valley_windows": [[w.start, w.stop] for w in baseline.s11_valley_windows],
@@ -167,12 +193,13 @@ def run_training(args):
         "split_sizes": {name: len(indices) for name, indices in splits.items()},
         "best_epoch": best_epoch,
         "best_validation_score": best_score,
+        "valley_tolerances": {"frequency_ghz": VALLEY_TOLERANCES[0], "depth_db": VALLEY_TOLERANCES[1]},
     }
     for name in ("validation", "test"):
         rows = splits[name]
         actual = dataset.curves[rows]
         predicted = predict_curves(model, dataset.inputs[rows])
-        report[name] = curve_metrics(frequencies, predicted, actual)
+        report[name] = curve_metrics(frequencies, predicted, actual, valley_tolerances=VALLEY_TOLERANCES)
         if name == "test":
             write_predictions(args.out_dir / "test_predictions.csv", [dataset.keys[i] for i in rows],
                               dataset.inputs[rows], frequencies, predicted, actual)
@@ -189,6 +216,9 @@ def main():
     parser.add_argument("--base-run", required=True, type=Path, help="PCA training directory with best.pt and split.csv")
     parser.add_argument("--data-dir", type=Path, default=Path("datas"))
     parser.add_argument("--out-dir", type=Path, default=Path("runs/s11_landmarks"))
+    parser.add_argument("--landmark-head", default="mlp",
+                        choices=("mlp", "window-mlp", "attention", "depth-attention", "depth-mlp"))
+    parser.add_argument("--valley-loss", choices=("base", "tail", "joint"), default="base")
     parser.add_argument("--epochs", type=int, default=400)
     parser.add_argument("--patience", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=64)
