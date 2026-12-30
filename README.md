@@ -2,6 +2,10 @@
 
 输入上下两层 RDL 的 X、Y 平移和旋转角，输出训练频率网格上的 S21、S11 幅值曲线，单位为 dB。下面的流程使用一阶段联合训练和 S11 谷深注意力。已有 PCA 权重时，也可以使用文末的两阶段流程。
 
+![谷深注意力模型的前向传播结构图](docs/figures/depth-attention-architecture.svg)
+
+图 1　`depth-attention` 的前向传播。共享骨干连接全频 PCA 分支和 S11 谷底分支。Transformer 为每个窗口提供一个谷深修正量，单谷解码器据此重建并拼接 S11 曲线。
+
 ## 1. 安装依赖
 
 在仓库根目录用 [uv](https://docs.astral.sh/uv/) 安装锁定的依赖。项目要求 Python 3.10 或以上。
