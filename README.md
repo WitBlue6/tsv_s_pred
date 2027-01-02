@@ -4,7 +4,7 @@
 
 ![谷深注意力模型的前向传播结构图](docs/figures/neural-refine-architecture.svg)
 
-图 1　`neural-refine` 的前向传播。两个 MLP 在频率网格上输出 S21 和 S11 基线。Transformer 为每个 S11 窗口提供谷深修正量，单谷解码器据此重建并拼接窗口内曲线。
+图 1　`neural-refine` 的前向传播。两个 MLP 在频率网格上输出 S21 和 S11 基线。Transformer 读取最后 K 个窗口 token，逐窗口修正谷深参数。单谷解码器使用 S11 基线端点，在原频率网格上重建窗口，再把这些采样值写回 S11 基线。
 
 ## 1. 安装依赖
 
